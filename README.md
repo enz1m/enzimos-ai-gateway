@@ -61,8 +61,9 @@ enzimos-ai-gateway --config /path/providers.json \
   --socket /path/private-directory/service.sock
 ```
 
-The socket directory must be private and owned. The packaged user unit starts with the enzUI session and reads `ai-providers.json` from the user manager’s XDG configuration directory. Use owned mode-0600 regular files for provider credentials. The same-UID boundary is not strong
-isolation from hostile applications; sandboxed app enrollment/portals are later work.
+The socket directory must be private and owned. The packaged user unit starts with the enzUI session and reads `ai-providers.json` from the user manager’s XDG configuration directory. Provider API keys and ChatGPT accounts are stored in the user's Secret Service
+keyring. The gateway imports private legacy key and account files after the
+keyring is unlocked and removes the old files after verifying the stored secret.
 
 ## Typed preference control
 
@@ -83,7 +84,8 @@ must be owned mode0700. Files are owned mode0600, regular, single-link and opene
 without following symlinks. Writes use an exclusive lock, atomic rename and fsync;
 external edits cause a conflict until restart. Without this option the read API
 works but mutation is unavailable. Sample units use a private `StateDirectory`
-and `%S/<service>/preferences.json`; configuration/credentials stay read-only.
+and `%S/<service>/preferences.json`. The user unit grants write access to
+the old Settings credential directory for migration.
 
 Settings must use its existing broker consent and call-liveness checks before
 forwarding agent changes. The socket authenticates the account UID, not a specific

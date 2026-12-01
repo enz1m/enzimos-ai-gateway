@@ -21,6 +21,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=%t/enzimos-ai-gateway
+ReadWritePaths=-%E/enzimos/credentials
 KillMode=control-group
 Restart=on-failure
 [Install]

@@ -15,6 +15,10 @@ fn body(v: Value) -> Map<String, Value> {
     v.as_object().unwrap().clone()
 }
 
+fn reply(out: &str) -> Value {
+    serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
 #[test]
 fn local_default_and_explicit_cloud_without_fallback() {
     let c = config("/run/x.sock", "https://api.example.com/v1/");
@@ -172,6 +176,51 @@ fn credentials_must_be_private_regular_files() {
     assert!(credential(dir.path().join("link").to_str().unwrap()).is_err());
     std::fs::write(&path, "bad token\n").unwrap();
     assert!(credential(path.to_str().unwrap()).is_err());
+}
+
+#[test]
+fn keyring_credentials_come_from_the_cache_only() {
+    let mut c = config("/x", "https://api.example.com/v1");
+    c["providers"]["cloud"]["credential_keyring"] = json!(true);
+    c["providers"]["keyed"] = c["providers"]["cloud"].clone();
+    let route_to = |c: &Value, name: &str| {
+        route(
+            c,
+            &mut body(json!({"provider": name})),
+            "/v1/chat/completions",
+        )
+    };
+    // Never sent without its key.
+    assert_eq!(
+        route_to(&c, "cloud").unwrap_err(),
+        "API key unavailable: unlock the keyring"
+    );
+    crate::keyring::insert("keyed", "sk-from-keyring");
+    let Target::Remote { headers, .. } = route_to(&c, "keyed").unwrap() else {
+        panic!("a cloud provider routes remotely")
+    };
+    assert_eq!(
+        headers,
+        [(
+            "Authorization".to_owned(),
+            "Bearer sk-from-keyring".to_owned()
+        )]
+    );
+    // One source only, and a malformed marker is refused.
+    c["providers"]["keyed"]["credential_file"] = json!("/x/token");
+    assert_eq!(
+        route_to(&c, "keyed").unwrap_err(),
+        "invalid credential file"
+    );
+    c["providers"]["keyed"]["credential_file"] = Value::Null;
+    c["providers"]["keyed"]["credential_keyring"] = json!("yes");
+    assert_eq!(
+        route_to(&c, "keyed").unwrap_err(),
+        "invalid keyring credential"
+    );
+    assert_eq!(crate::keyring::token(b" sk-1\n"), Some("sk-1".to_owned()));
+    assert_eq!(crate::keyring::token(b"two words"), None);
+    assert_eq!(crate::keyring::token(b""), None);
 }
 
 async fn request(socket: &Path, raw: String) -> String {
@@ -447,6 +496,7 @@ mod chatgpt_tests {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "needs a private session with an unlocked Secret Service"]
 async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     let dir = private_dir();
     let nonce = Arc::new(Mutex::new(String::new()));
@@ -488,8 +538,6 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     let config = json!({"default_provider": "chatgpt", "providers": {"chatgpt": {"kind": "chatgpt-login", "enabled": true,
         "auth_url": auth, "api_url": format!("{api}/v1")}}});
     let socket = start(config, dir.path(), true).await;
-    let reply =
-        |out: &str| serde_json::from_str::<Value>(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
 
     let begun = reply(
         &request(
@@ -557,9 +605,13 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         ("oaiapp_1", "c0de", pairs["code_challenge"].clone())
     );
     let account = dir.path().join("chatgpt-account.json");
+    assert!(!account.exists());
+    let keyring = keyring::Keyring::open().await.unwrap();
+    let load = |raw: Vec<u8>| serde_json::from_slice::<Value>(&raw).unwrap();
+    let account_secret = || keyring.read(keyring::ACCOUNT_SCHEMA, "chatgpt");
     assert_eq!(
-        std::fs::metadata(&account).unwrap().permissions().mode() & 0o777,
-        0o600
+        load(account_secret().await.unwrap().unwrap())["refresh_token"],
+        "rt1"
     );
 
     let chat = json!({"provider": "chatgpt", "model": "gpt-a", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
@@ -579,17 +631,25 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     );
 
     // An expiring access token is refreshed, and the rotated refresh token kept.
-    let mut saved: Value = serde_json::from_slice(&std::fs::read(&account).unwrap()).unwrap();
+    let mut saved = load(account_secret().await.unwrap().unwrap());
     saved["expires_at"] = json!(0);
-    std::fs::write(&account, saved.to_string()).unwrap();
+    keyring
+        .write(
+            keyring::ACCOUNT_SCHEMA,
+            "chatgpt",
+            &serde_json::to_vec(&saved).unwrap(),
+        )
+        .await
+        .unwrap();
     let models = reply(&request(&socket, "GET /v1/models HTTP/1.1\r\n\r\n".into()).await);
     assert_eq!(models["data"], json!([{"id": "gpt-a", "object": "model"}]));
     assert_eq!(
         api_seen.lock().unwrap().last().unwrap().2["authorization"],
         "Bearer at2"
     );
-    let saved: Value = serde_json::from_slice(&std::fs::read(&account).unwrap()).unwrap();
+    let saved = load(account_secret().await.unwrap().unwrap());
     assert_eq!(saved["refresh_token"], "rt2");
+    assert!(!account.exists());
 
     let out = reply(
         &request(
@@ -602,6 +662,7 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         .await,
     );
     assert_eq!(out, json!({"signed_in": false, "revoked": true}));
+    assert!(account_secret().await.unwrap().is_none());
     let revoked = auth_seen
         .lock()
         .unwrap()
@@ -613,4 +674,93 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     assert_eq!(upstream::query(&revoked)["token"], "rt2");
     let out = request(&socket, post("/v1/chat/completions", &chat)).await;
     assert!(out.contains("sign in to ChatGPT"), "{out}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "needs a private session with an unlocked Secret Service"]
+async fn legacy_credentials_migrate_to_keyring_once() {
+    let dir = private_dir();
+    let provider = "migrated-fixture";
+    let key_path = dir.path().join("legacy.key");
+    let account_path = dir.path().join("chatgpt-account.json");
+    let account = json!({"refresh_token": "fixture-refresh", "email": "fixture@example.org"});
+    for (path, contents) in [
+        (&key_path, "sk-fixture-migrated".to_owned()),
+        (&account_path, account.to_string()),
+    ] {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, contents.as_bytes()).unwrap();
+    }
+    let ring = keyring::Keyring::open().await.unwrap();
+    let mut config = config("/x", "https://x.example/v1");
+    config["providers"][provider] = json!({
+        "kind": "openai-compatible", "enabled": true, "base_url": "https://x.example/v1",
+        "credential_file": key_path,
+    });
+    let socket = start(config.clone(), dir.path(), true).await;
+    let status = reply(&request(&socket, "GET /v1/accounts/chatgpt HTTP/1.1\r\n\r\n".into()).await);
+    assert_eq!(status["signed_in"], true);
+    assert_eq!(status["email"], "fixture@example.org");
+    assert!(!account_path.exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &ring
+                .read(keyring::ACCOUNT_SCHEMA, "chatgpt")
+                .await
+                .unwrap()
+                .unwrap()
+        )
+        .unwrap(),
+        account,
+    );
+
+    keyring::ensure(&config).await;
+    assert!(!key_path.exists());
+    assert_eq!(
+        ring.read(keyring::SCHEMA, provider).await.unwrap().unwrap(),
+        b"sk-fixture-migrated"
+    );
+    let mut body = body(json!({"model": "m", "messages": []}));
+    body.insert("provider".into(), json!(provider));
+    let target = route(&config, &mut body, "/v1/chat/completions").unwrap();
+    let Target::Remote { headers, .. } = target else {
+        panic!("expected a cloud route")
+    };
+    assert_eq!(
+        headers,
+        [(
+            "Authorization".to_owned(),
+            "Bearer sk-fixture-migrated".to_owned()
+        )]
+    );
+    ring.delete(keyring::SCHEMA, provider).await.unwrap();
+    ring.delete(keyring::ACCOUNT_SCHEMA, "chatgpt")
+        .await
+        .unwrap();
+}
+
+#[test]
+fn legacy_credential_unlink_checks_identity() {
+    let dir = private_dir();
+    let path = dir.path().join("credential");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut &file, b"sk-old").unwrap();
+    let (read, _) = legacy_credential(&path, 16).unwrap().unwrap();
+    std::fs::write(&path, "edited").unwrap();
+    assert!(unlink_credential(&path, &read).is_err());
+    let (read, _) = legacy_credential(&path, 16).unwrap().unwrap();
+    std::fs::rename(&path, dir.path().join("original")).unwrap();
+    std::fs::write(&path, "replacement").unwrap();
+    assert!(unlink_credential(&path, &read).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
 }

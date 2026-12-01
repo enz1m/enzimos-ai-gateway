@@ -3,6 +3,7 @@
 //! local-to-cloud fallback. Provider credentials never leave this process.
 mod chatgpt;
 pub mod http;
+mod keyring;
 pub mod preferences;
 mod upstream;
 
@@ -23,40 +24,108 @@ use tokio::{
     net::{TcpStream, UnixListener, UnixStream},
 };
 
-#[allow(unsafe_code, reason = "Linux syscall ABI (getuid).")]
 pub fn credential(path: &str) -> Result<String, String> {
+    let (_, raw) = legacy_credential(Path::new(path), 16384)?
+        .ok_or("private owned credential file required")?;
+    keyring::token(&raw).ok_or_else(|| "invalid credential".into())
+}
+
+struct LegacyFile {
+    file: std::fs::File,
+    identity: std::fs::Metadata,
+}
+
+impl LegacyFile {
+    fn unchanged(&self, current: &std::fs::Metadata) -> bool {
+        current.is_file()
+            && self.identity.dev() == current.dev()
+            && self.identity.ino() == current.ino()
+            && self.identity.ctime() == current.ctime()
+            && self.identity.ctime_nsec() == current.ctime_nsec()
+            && current.nlink() == 1
+            && current.mode() & 0o077 == 0
+    }
+}
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (getuid).")]
+fn legacy_credential(path: &Path, limit: u64) -> Result<Option<(LegacyFile, Vec<u8>)>, String> {
     let refuse = || "private owned credential file required".to_owned();
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|_| refuse())?;
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(refuse()),
+    };
     let m = file.metadata().map_err(|_| refuse())?;
     if !m.is_file()
         || m.uid() != unsafe { libc::getuid() }
         || m.mode() & 0o077 != 0
         || m.nlink() != 1
-        || m.len() > 16384
+        || m.len() > limit
     {
         return Err(refuse());
     }
     let mut raw = Vec::new();
     (&mut file)
-        .take(16385)
+        .take(limit + 1)
         .read_to_end(&mut raw)
         .map_err(|_| refuse())?;
-    if raw.len() > 16384 {
+    if raw.len() as u64 > limit {
         return Err(refuse());
     }
-    let token = std::str::from_utf8(&raw)
-        .ok()
-        .filter(|t| t.is_ascii())
-        .map(str::trim)
-        .ok_or("invalid credential")?;
-    if token.is_empty() || !token.bytes().all(|c| (33..=126).contains(&c)) {
-        return Err("invalid credential".into());
+    let file = LegacyFile { file, identity: m };
+    if !file.unchanged(&file.file.metadata().map_err(|_| refuse())?) {
+        return Err(refuse());
     }
-    Ok(token.to_owned())
+    Ok(Some((file, raw)))
+}
+
+fn unlink_credential(path: &Path, file: &LegacyFile) -> Result<(), String> {
+    let error = || "old credential file could not be removed".to_owned();
+    use std::os::fd::AsRawFd as _;
+    let parent_path = path.parent().ok_or_else(error)?;
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent_path)
+        .map_err(|_| error())?;
+    let directory = parent.metadata().map_err(|_| error())?;
+    let name = path.file_name().ok_or_else(error)?;
+    let entry = Path::new("/proc/self/fd")
+        .join(parent.as_raw_fd().to_string())
+        .join(name);
+    let current = std::fs::symlink_metadata(&entry).map_err(|_| error())?;
+    if !file.unchanged(&current)
+        || directory.uid() != current.uid()
+        || directory.mode() & 0o022 != 0
+    {
+        return Err(error());
+    }
+    std::fs::remove_file(entry).map_err(|_| error())?;
+    parent.sync_all().map_err(|_| error())
+}
+
+fn provider_credential(provider: &Value, name: &str) -> Result<Option<String>, String> {
+    let file = match provider.get("credential_file") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(file)) => Some(file.as_str()).filter(|f| !f.is_empty()),
+        Some(_) => return Err("invalid credential file".into()),
+    };
+    let keyring = keyring::wanted(provider)?;
+    match (file, keyring) {
+        (Some(_), true) => Err("invalid credential file".into()),
+        (Some(file), false) => match legacy_credential(Path::new(file), 16384)? {
+            Some((_, raw)) => keyring::token(&raw)
+                .map(Some)
+                .ok_or_else(|| "invalid credential".into()),
+            None => keyring::cached(name).map(Some),
+        },
+        (None, true) => keyring::cached(name).map(Some),
+        (None, false) => Ok(None),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -243,17 +312,8 @@ pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Resul
         return Err("provider endpoint unsupported".into());
     }
     let mut headers = Vec::new();
-    // A misconfigured (non-string) credential path is refused, never sent without auth.
-    let file = match provider.get("credential_file") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(file)) => Some(file.as_str()).filter(|f| !f.is_empty()),
-        Some(_) => return Err("invalid credential file".into()),
-    };
-    if let Some(file) = file {
-        headers.push((
-            "Authorization".to_owned(),
-            format!("Bearer {}", credential(file)?),
-        ));
+    if let Some(key) = provider_credential(provider, name.as_str().unwrap_or_default())? {
+        headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
     }
     let tls = url.scheme == "https";
     Ok(Target::Remote {
@@ -402,6 +462,21 @@ impl Gateway {
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
+        let migration = self.clone();
+        tokio::spawn(async move {
+            keyring::ensure(&migration.base).await;
+            if migration.base["providers"]
+                .as_object()
+                .is_some_and(|providers| {
+                    providers
+                        .values()
+                        .any(|provider| provider["kind"] == "chatgpt-login")
+                })
+                && let Some(account) = &migration.accounts
+            {
+                account.status().await;
+            }
+        });
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 // Back off on descriptor exhaustion instead of spinning.
@@ -464,8 +539,9 @@ impl Gateway {
         if request.method == "GET" {
             let config = self.config.lock().unwrap().clone();
             return match path {
-                "/v1/accounts/chatgpt" => Ok(Some((200, self.accounts()?.status()))),
+                "/v1/accounts/chatgpt" => Ok(Some((200, self.accounts()?.status().await))),
                 "/v1/models" => {
+                    keyring::ensure(&config).await;
                     let name = upstream::query(query).remove("provider");
                     self.models(&config, name)
                         .await
@@ -532,6 +608,7 @@ impl Gateway {
                 .get("preferences")
                 .and_then(|p| p.get("default_provider"))
             {
+                keyring::ensure(&self.base).await;
                 let mut probe = Map::new();
                 probe.insert("provider".into(), name.clone());
                 route(&self.base, &mut probe, "/v1/chat/completions").map_err(Failure::Bad)?;
@@ -552,6 +629,7 @@ impl Gateway {
             return Ok(Some((429, json!({"error": "AI gateway busy"}))));
         }
         let config = self.config.lock().unwrap().clone();
+        keyring::ensure(&config).await;
         let target = route(&config, &mut body, path).map_err(Failure::Bad)?;
         self.active.fetch_add(1, Ordering::SeqCst);
         // The client disconnecting cancels the provider request.
@@ -609,14 +687,8 @@ impl Gateway {
                     upstream::Endpoint::parse(provider["base_url"].as_str().unwrap_or_default())
                         .map_err(Failure::Bad)?;
                 let mut headers = Vec::new();
-                if let Some(file) = provider["credential_file"]
-                    .as_str()
-                    .filter(|f| !f.is_empty())
-                {
-                    headers.push((
-                        "Authorization".to_owned(),
-                        format!("Bearer {}", credential(file).map_err(Failure::Bad)?),
-                    ));
+                if let Some(key) = provider_credential(provider, &name).map_err(Failure::Bad)? {
+                    headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
                 }
                 read(
                     endpoint

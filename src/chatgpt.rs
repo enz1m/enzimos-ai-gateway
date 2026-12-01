@@ -141,55 +141,55 @@ impl Accounts {
         }
     }
 
-    /// The account file: private, owned like its folder, not a link.
-    fn load(&self) -> Value {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let read = || -> Option<Value> {
-            let owner = std::fs::metadata(self.file.parent()?).ok()?.uid();
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&self.file)
-                .ok()?;
-            let m = file.metadata().ok()?;
-            if !m.is_file() || m.uid() != owner || m.mode() & 0o077 != 0 || m.len() > 65536 {
-                return None;
-            }
-            let mut raw = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut raw).ok()?;
-            serde_json::from_slice(&raw).ok().filter(Value::is_object)
+    async fn load(&self, keyring: &crate::keyring::Keyring) -> Result<Value, String> {
+        let parse = |raw: &[u8]| {
+            serde_json::from_slice::<Value>(raw)
+                .ok()
+                .filter(Value::is_object)
         };
-        read().unwrap_or_else(|| json!({}))
+        let raw = crate::keyring::migrate(
+            keyring,
+            crate::keyring::ACCOUNT_SCHEMA,
+            "chatgpt",
+            &self.file,
+            65536,
+            parse,
+        )
+        .await?;
+        match raw {
+            Some(raw) => parse(&raw).ok_or_else(|| "invalid ChatGPT account in the keyring".into()),
+            None => Ok(json!({})),
+        }
     }
 
-    fn store(&self, account: &Value) -> Result<(), String> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let temporary = self.file.with_extension("new");
-        let _ = std::fs::remove_file(&temporary);
-        let written = (|| {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&temporary)?;
-            std::io::Write::write_all(&mut file, account.to_string().as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, &self.file)
-        })();
-        let _ = std::fs::remove_file(&temporary);
-        written.map_err(|_| "account state unavailable".to_owned())
+    async fn store(
+        &self,
+        keyring: &crate::keyring::Keyring,
+        account: &Value,
+    ) -> Result<(), String> {
+        let raw = serde_json::to_vec(account).map_err(|_| "invalid account state")?;
+        keyring
+            .write(crate::keyring::ACCOUNT_SCHEMA, "chatgpt", &raw)
+            .await
     }
 
-    /// What Settings shows: the account, and a sign-in in progress or its failure.
-    pub(crate) fn status(&self) -> Value {
-        let account = self.load();
+    pub(crate) async fn status(&self) -> Value {
+        let _guard = self.lock.lock().await;
+        let result = crate::keyring::bounded(async {
+            let keyring = crate::keyring::Keyring::open().await?;
+            self.load(&keyring).await
+        })
+        .await;
+        let (account, keyring_error) = match result {
+            Ok(account) => (account, None),
+            Err(error) => (Value::Null, Some(error)),
+        };
         let attempt = self.attempt.lock().map(|a| a.clone()).unwrap_or_default();
         json!({
             "signed_in": account["refresh_token"].is_string(),
             "email": account["email"],
             "waiting": self.waiting.load(Ordering::SeqCst),
-            "error": attempt.flatten(),
+            "error": keyring_error.or(attempt.flatten()),
         })
     }
 
@@ -201,10 +201,16 @@ impl Accounts {
             return Err("a ChatGPT sign-in is already waiting".into());
         }
         let started = async {
-            let mut account = self.load();
+            let mut account = {
+                let _guard = self.lock.lock().await;
+                crate::keyring::bounded(async {
+                    let keyring = crate::keyring::Keyring::open().await?;
+                    self.load(&keyring).await
+                })
+                .await?
+            };
             if !account["host_id"].is_string() {
                 account["host_id"] = json!(random(16)?);
-                self.store(&account)?;
             }
             // Only the port of the registered callback may change later.
             let listener = match TcpListener::bind(("127.0.0.1", PORT)).await {
@@ -271,6 +277,7 @@ impl Accounts {
                     state,
                     nonce,
                     registered,
+                    host_id: account["host_id"].as_str().unwrap_or_default().into(),
                 },
             ))
         }
@@ -341,18 +348,30 @@ impl Accounts {
             return Err("the sign-in identity did not match this request".into());
         }
         let _guard = self.lock.lock().await;
-        let mut account = self.load();
-        account["client_id"] = json!(client_id);
-        account["email"] = id["email"].clone();
-        account["id_token"] = tokens["id_token"].clone();
+        let mut account = json!({
+            "host_id": flow.host_id,
+            "client_id": client_id,
+            "email": id["email"],
+            "id_token": tokens["id_token"],
+        });
         keep(&mut account, &tokens)?;
-        self.store(&account)
+        crate::keyring::bounded(async {
+            let keyring = crate::keyring::Keyring::open().await?;
+            self.store(&keyring, &account).await
+        })
+        .await
     }
 
     /// A current access token, refreshed when it is about to expire.
     async fn access_token(&self, config: &Value) -> Result<String, Failure> {
         let _guard = self.lock.lock().await;
-        let mut account = self.load();
+        let (keyring, mut account) = crate::keyring::bounded(async {
+            let keyring = crate::keyring::Keyring::open().await?;
+            let account = self.load(&keyring).await?;
+            Ok((keyring, account))
+        })
+        .await
+        .map_err(Failure::Bad)?;
         let signed_out = || Failure::Bad("sign in to ChatGPT in Settings first".into());
         let refresh = account["refresh_token"]
             .as_str()
@@ -382,8 +401,10 @@ impl Accounts {
         let tokens = match tokens {
             Ok(tokens) => tokens,
             Err(error) if error == "invalid_grant" => {
-                forget(&mut account);
-                let _ = self.store(&account);
+                let _ = crate::keyring::bounded(
+                    keyring.delete(crate::keyring::ACCOUNT_SCHEMA, "chatgpt"),
+                )
+                .await;
                 return Err(Failure::Bad(
                     "the ChatGPT sign-in has expired; sign in again in Settings".into(),
                 ));
@@ -391,19 +412,25 @@ impl Accounts {
             Err(_) => return Err(Failure::Unavailable),
         };
         keep(&mut account, &tokens).map_err(Failure::Bad)?;
-        self.store(&account).map_err(Failure::Bad)?;
+        crate::keyring::bounded(self.store(&keyring, &account))
+            .await
+            .map_err(Failure::Bad)?;
         account["access_token"]
             .as_str()
             .map(str::to_owned)
             .ok_or_else(signed_out)
     }
 
-    /// Sign out: revoke the refresh token and forget the tokens; the
-    /// registration and host identity stay for the next sign-in.
+    /// Revokes the refresh token and removes the account from the keyring.
     pub(crate) async fn sign_out(&self, config: &Value) -> Result<Value, String> {
         let provider = Provider::new(config)?;
         let _guard = self.lock.lock().await;
-        let mut account = self.load();
+        let (keyring, account) = crate::keyring::bounded(async {
+            let keyring = crate::keyring::Keyring::open().await?;
+            let account = self.load(&keyring).await?;
+            Ok((keyring, account))
+        })
+        .await?;
         let mut revoked = false;
         if let (Some(token), Some(client_id)) = (
             account["refresh_token"].as_str(),
@@ -411,8 +438,7 @@ impl Accounts {
         ) {
             revoked = revoke(&provider, token, client_id).await.is_ok();
         }
-        forget(&mut account);
-        self.store(&account)?;
+        crate::keyring::bounded(keyring.delete(crate::keyring::ACCOUNT_SCHEMA, "chatgpt")).await?;
         Ok(json!({"signed_in": false, "revoked": revoked}))
     }
 
@@ -531,6 +557,7 @@ struct Flow {
     state: String,
     nonce: String,
     registered: Option<String>,
+    host_id: String,
 }
 
 fn keep(account: &mut Value, tokens: &Value) -> Result<(), String> {
@@ -552,14 +579,6 @@ fn keep(account: &mut Value, tokens: &Value) -> Result<(), String> {
         return Err("the sign-in returned no lasting access".into());
     }
     Ok(())
-}
-
-fn forget(account: &mut Value) {
-    if let Some(account) = account.as_object_mut() {
-        for key in ["access_token", "refresh_token", "id_token", "expires_at"] {
-            account.remove(key);
-        }
-    }
 }
 
 /// POST a token request; an OAuth error comes back as its `error` code.
