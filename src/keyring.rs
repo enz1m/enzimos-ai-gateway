@@ -33,7 +33,7 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
 /// boolean is a misconfiguration, which routing refuses.
 pub(crate) fn wanted(provider: &Value) -> Result<bool, String> {
     match provider.get("credential_keyring") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        None | Some(Value::Null | Value::Bool(false)) => Ok(false),
         Some(Value::Bool(true)) => Ok(true),
         Some(_) => Err("invalid keyring credential".into()),
     }

@@ -189,7 +189,7 @@ impl Accounts {
             "signed_in": account["refresh_token"].is_string(),
             "email": account["email"],
             "waiting": self.waiting.load(Ordering::SeqCst),
-            "error": keyring_error.or(attempt.flatten()),
+            "error": keyring_error.or_else(|| attempt.flatten()),
         })
     }
 
