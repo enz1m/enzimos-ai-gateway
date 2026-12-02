@@ -36,10 +36,9 @@ secret is shipped, and no other program's auth cache is read.
 - `POST /v1/accounts/chatgpt/logout` `{"provider": NAME}` revokes the refresh
   token (the discovery document's `revocation_endpoint`) and forgets the tokens.
 
-Tokens are kept in `chatgpt-account.json` (mode 0600) beside the preferences file,
-so sign-in needs `--preferences`. Access tokens are refreshed shortly before they
-expire; the rotated refresh token replaces the old one, and refreshes are
-serialized. The adapter checks issuer, audience, expiry and nonce on the ID token returned
+Sign-in needs `--preferences`. The user’s Secret Service keyring stores the
+account tokens. The gateway serializes refreshes and retains the rotated refresh token.
+The adapter checks issuer, audience, expiry and nonce on the ID token returned
 directly by its TLS token exchange; it does not separately validate that token's
 signature. The token only labels the account. A grant without
 `chatgpt.tokens.use.direct` is refused.

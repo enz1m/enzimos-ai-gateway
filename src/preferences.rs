@@ -95,9 +95,7 @@ impl Preferences {
                     .map_err(|_| Error::Invalid("preference object required".into()))?;
                 let mut merged = defaults;
                 merged.extend(stored);
-                // A stored choice the current configuration no longer accepts
-                // falls back to the defaults instead of keeping the service down.
-                // The file stays as written so later commits still detect edits.
+                // Preserve the stored revision so later writes detect edits even when defaults are used.
                 match (preferences.validate)(merged) {
                     Ok(stored) => value = stored,
                     Err(e) => eprintln!("enzimos-ai-gateway: stored preferences ignored: {e}"),

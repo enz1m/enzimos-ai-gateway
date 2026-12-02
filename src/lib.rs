@@ -433,9 +433,7 @@ impl Gateway {
             if value.len() != 1 || !value.get("default_provider").is_some_and(Value::is_string) {
                 return Err("registered provider selection required".into());
             }
-            // Only the registration is checked here; credentials and the
-            // enabled flag are checked per request and before a commit, so
-            // a broken cloud key never stops local AI from starting.
+            // Credential and enabled checks are deferred so a broken cloud key cannot block local startup.
             let name = value["default_provider"].as_str().unwrap_or_default();
             if validator_config["providers"].get(name).is_none() {
                 return Err("unknown provider".into());

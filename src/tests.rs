@@ -190,7 +190,6 @@ fn keyring_credentials_come_from_the_cache_only() {
             "/v1/chat/completions",
         )
     };
-    // Never sent without its key.
     assert_eq!(
         route_to(&c, "cloud").unwrap_err(),
         "API key unavailable: unlock the keyring"
@@ -206,7 +205,6 @@ fn keyring_credentials_come_from_the_cache_only() {
             "Bearer sk-from-keyring".to_owned()
         )]
     );
-    // One source only, and a malformed marker is refused.
     c["providers"]["keyed"]["credential_file"] = json!("/x/token");
     assert_eq!(
         route_to(&c, "keyed").unwrap_err(),
@@ -560,7 +558,6 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     assert_eq!(pairs["resource"], "https://api.openai.com/v1");
     assert!(pairs["scope"].contains("chatgpt.tokens.use.direct"));
     *nonce.lock().unwrap() = pairs["nonce"].clone();
-    // The browser returns to the loopback callback.
     let callback = pairs["redirect_uri"]
         .strip_prefix("http://")
         .unwrap()
@@ -630,7 +627,6 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         false
     );
 
-    // An expiring access token is refreshed, and the rotated refresh token kept.
     let mut saved = load(account_secret().await.unwrap().unwrap());
     saved["expires_at"] = json!(0);
     keyring

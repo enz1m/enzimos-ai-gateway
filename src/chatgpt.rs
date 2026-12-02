@@ -538,8 +538,7 @@ impl Accounts {
                 writer.write_all(&out).await.map_err(|_| Failure::Closed)?;
             }
             if translator.done || n == 0 || response.finished() {
-                // A stream that ends without `response.completed` is cut
-                // short: the missing `[DONE]` tells the client so.
+                // A missing `[DONE]` tells the client the provider stream ended early.
                 return if translator.done {
                     Ok(())
                 } else {
