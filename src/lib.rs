@@ -22,7 +22,10 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UnixListener, UnixStream},
+    sync::Semaphore,
 };
+
+const MAX_ACTIVE_REQUESTS: usize = 2;
 
 pub fn credential(path: &str) -> Result<String, String> {
     let (_, raw) = legacy_credential(Path::new(path), 16384)?
@@ -341,7 +344,7 @@ pub struct Gateway {
     config: Mutex<Value>,
     base: Value,
     preferences: Mutex<Preferences>,
-    active: AtomicUsize,
+    provider_slots: Semaphore,
     clients: AtomicUsize,
     uid: u32,
     /// The ChatGPT account, kept beside the preferences file.
@@ -452,7 +455,7 @@ impl Gateway {
             config: Mutex::new(effective),
             base,
             preferences: Mutex::new(preferences),
-            active: AtomicUsize::new(0),
+            provider_slots: Semaphore::new(MAX_ACTIVE_REQUESTS),
             clients: AtomicUsize::new(0),
             uid: unsafe { libc::getuid() },
             accounts,
@@ -596,7 +599,7 @@ impl Gateway {
             return result.map(|value| Some((200, value))).map_err(Failure::Bad);
         }
         if path == "/v1/preferences" {
-            if self.active.load(Ordering::SeqCst) > 0 {
+            if self.provider_slots.available_permits() < MAX_ACTIVE_REQUESTS {
                 return Ok(Some((
                     409,
                     json!({"error": "provider jobs active; retry after completion"}),
@@ -623,20 +626,18 @@ impl Gateway {
             *self.config.lock().unwrap() = config;
             return Ok(Some((200, snapshot)));
         }
-        if self.active.load(Ordering::SeqCst) >= 2 {
+        let Ok(_slot) = self.provider_slots.try_acquire() else {
             return Ok(Some((429, json!({"error": "AI gateway busy"}))));
-        }
+        };
         let config = self.config.lock().unwrap().clone();
         keyring::ensure(&config).await;
         let target = route(&config, &mut body, path).map_err(Failure::Bad)?;
-        self.active.fetch_add(1, Ordering::SeqCst);
         // The client disconnecting cancels the provider request.
         let body = Value::Object(body);
         let result = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(1800), self.proxy(&target, &body, writer, started)) => result.map_err(|_| Failure::Unavailable).and_then(|r| r),
             () = client_gone(reader) => Err(Failure::Closed),
         };
-        self.active.fetch_sub(1, Ordering::SeqCst);
         result.map(|()| None)
     }
 

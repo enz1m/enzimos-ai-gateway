@@ -68,6 +68,11 @@ const LOCKED: &str = "keyring locked";
 
 static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(test)]
+pub(crate) async fn hold_refresh() -> tokio::sync::MutexGuard<'static, ()> {
+    REFRESH.lock().await
+}
+
 pub(crate) async fn ensure(config: &Value) {
     let _guard = REFRESH.lock().await;
     let Some(providers) = config["providers"].as_object() else {

@@ -297,6 +297,59 @@ async fn stream_relay_strips_routing_fields() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn credential_refresh_does_not_overbook_provider_requests() {
+    let dir = private_dir();
+    let local = dir.path().join("local.sock");
+    let upstream = UnixListener::bind(&local).unwrap();
+    let socket = start(
+        config(local.to_str().unwrap(), "https://x.example/v1"),
+        dir.path(),
+        false,
+    )
+    .await;
+    let send = || {
+        let socket = socket.clone();
+        tokio::spawn(async move {
+            request(
+                &socket,
+                post(
+                    "/v1/chat/completions",
+                    &json!({"provider": "local", "messages": [], "stream": true}),
+                ),
+            )
+            .await
+        })
+    };
+    let first = send();
+    let (mut first_upstream, _) = upstream.accept().await.unwrap();
+
+    let refresh = crate::keyring::hold_refresh().await;
+    let mut second = send();
+    let mut third = send();
+    let (reply, remaining) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            out = &mut second => (out.unwrap(), third),
+            out = &mut third => (out.unwrap(), second),
+        }
+    })
+    .await
+    .expect("one request must be refused while credential refresh is pending");
+    assert!(reply.starts_with("HTTP/1.1 429"), "{reply}");
+    drop(refresh);
+
+    let (mut remaining_upstream, _) = upstream.accept().await.unwrap();
+    for upstream in [&mut first_upstream, &mut remaining_upstream] {
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: done\n\n")
+            .await
+            .unwrap();
+        upstream.shutdown().await.unwrap();
+    }
+    assert!(first.await.unwrap().starts_with("HTTP/1.1 200"));
+    assert!(remaining.await.unwrap().starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn failed_local_never_reaches_the_cloud() {
     let dir = private_dir();
     let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
