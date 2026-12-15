@@ -2,7 +2,7 @@
 Description=enzimOS AI provider gateway
 After=enzimos-ai-setup.service
 ConditionPathExists=%E/enzimos/ai-providers.json
-PartOf=enzui-session.target
+PartOf=enzimos-session.target
 
 [Service]
 Type=simple
@@ -25,4 +25,4 @@ ReadWritePaths=-%E/enzimos/credentials
 KillMode=control-group
 Restart=on-failure
 [Install]
-WantedBy=enzui-session.target
+WantedBy=enzimos-session.target
