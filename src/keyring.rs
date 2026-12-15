@@ -2,7 +2,7 @@
 //! Provider API keys kept in the user's keyring (Secret Service).
 //!
 //! Settings stores each key as an item with the attributes
-//! `xdg:schema = org.enzimos.AIProvider` and `provider = <name>`, and marks
+//! `xdg:schema = dev.enzim.AIProvider` and `provider = <name>`, and marks
 //! the provider with `"credential_keyring": true`. The gateway reads the keys
 //! into memory before routing, because routing itself is synchronous; a key
 //! the keyring cannot give (locked, missing) is retried at most every few
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value as Variant};
 
 /// The Secret Service schema Settings stores provider keys under.
-pub(crate) const SCHEMA: &str = "org.enzimos.AIProvider";
+pub(crate) const SCHEMA: &str = "dev.enzim.AIProvider";
 
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -60,7 +60,7 @@ pub(crate) fn token(raw: &[u8]) -> Option<String> {
         .then(|| token.to_owned())
 }
 
-pub(crate) const ACCOUNT_SCHEMA: &str = "org.enzimos.AIProvider.Account";
+pub(crate) const ACCOUNT_SCHEMA: &str = "dev.enzim.AIProvider.Account";
 const SERVICE: &str = "org.freedesktop.secrets";
 const ROOT: &str = "/org/freedesktop/secrets";
 const UNAVAILABLE: &str = "keyring unavailable";
