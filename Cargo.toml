@@ -18,6 +18,7 @@ uuid = "1"
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 tempfile = "3"
 
 [profile.dev]

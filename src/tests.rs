@@ -37,6 +37,7 @@ fn local_default_and_explicit_cloud_without_fallback() {
         tls,
         path,
         headers,
+        ..
     } = route(&c, &mut b, "/v1/responses").unwrap()
     else {
         panic!()
@@ -915,4 +916,179 @@ fn legacy_credential_unlink_checks_identity() {
     std::fs::write(&path, "replacement").unwrap();
     assert!(unlink_credential(&path, &read).is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
+}
+
+/// A paired server's CA, its HTTPS certificate for `localhost`, and a device
+/// certificate from its separate device authority, as PEM.
+struct PairedFixture {
+    ca: String,
+    server_chain: String,
+    server_key: String,
+    device_ca: String,
+    device: String,
+}
+
+fn paired_fixture() -> PairedFixture {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    let authority = |name: &str| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), Issuer::new(params, key))
+    };
+    let (ca, ca_issuer) = authority("server CA");
+    let (device_ca, device_issuer) = authority("device CA");
+    let server_key = KeyPair::generate().unwrap();
+    let server = CertificateParams::new(vec!["localhost".into()])
+        .unwrap()
+        .signed_by(&server_key, &ca_issuer)
+        .unwrap();
+    let device_key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "device-1");
+    let device = params.signed_by(&device_key, &device_issuer).unwrap();
+    PairedFixture {
+        server_chain: format!("{}{ca}", server.pem()),
+        ca,
+        server_key: server_key.serialize_pem(),
+        device_ca,
+        device: format!("{}{}", device.pem(), device_key.serialize_pem()),
+    }
+}
+
+/// A server that answers only devices of its own authority: it records each
+/// request and streams a reply.
+async fn fake_server(
+    fixture: &PairedFixture,
+) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(fixture.device_ca.as_bytes()).unwrap())
+        .unwrap();
+    let verifier = tokio_rustls::rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .unwrap();
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            CertificateDer::pem_slice_iter(fixture.server_chain.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            PrivateKeyDer::from_pem_slice(fixture.server_key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let task = tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let mut buf = vec![0u8; 65536];
+            let n = tls.read(&mut buf).await.unwrap_or(0);
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: from the server\n\n")
+                .await;
+            let _ = tls.shutdown().await;
+        }
+    });
+    (port, seen, task)
+}
+
+fn private_file(path: &Path, contents: &str) {
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn paired_server_uses_the_device_certificate_and_never_falls_back() {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let dir = private_dir();
+    let local = dir.path().join("local.sock");
+    let local_seen = fake_local(local.clone()).await;
+    let fixture = paired_fixture();
+    let (port, seen, server) = fake_server(&fixture).await;
+    private_file(&dir.path().join("ca.pem"), &fixture.ca);
+    private_file(&dir.path().join("device.pem"), &fixture.device);
+
+    let providers = dir.path().join("providers.d");
+    std::fs::create_dir(&providers).unwrap();
+    let provider = |kind: &str| {
+        json!({"providers": {"server-tower": {
+            "kind": kind, "enabled": true, "label": "tower",
+            "base_url": format!("https://localhost:{port}/api/v1/device/ai/v1"),
+            "ca_file": dir.path().join("ca.pem"), "identity_file": dir.path().join("device.pem"),
+            "capabilities": ["chat"]}}})
+        .to_string()
+    };
+    private_file(
+        &providers.join("server-tower.json"),
+        &provider("enzimos-server"),
+    );
+    // Another kind, or a file others could change, adds nothing.
+    private_file(
+        &providers.join("other.json"),
+        &provider("openai-compatible").replace("server-tower", "sneaky"),
+    );
+    let loose = providers.join("loose.json");
+    private_file(
+        &loose,
+        &provider("enzimos-server").replace("server-tower", "loose"),
+    );
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+    let mut c = json!({"default_provider": "local", "providers": {"local": {"kind": "local", "socket": local}}});
+    add_server_providers(&mut c, &providers);
+    let names: Vec<&String> = c["providers"].as_object().unwrap().keys().collect();
+    assert_eq!(names, ["local", "server-tower"]);
+    let socket = start(c, dir.path(), false).await;
+
+    let ask = || {
+        request(
+            &socket,
+            post(
+                "/v1/chat/completions",
+                &json!({"provider": "server-tower", "messages": [{"role": "user", "content": "hi"}], "stream": true}),
+            ),
+        )
+    };
+    let out = ask().await;
+    assert!(
+        out.starts_with("HTTP/1.1 200 OK") && out.contains("from the server"),
+        "{out}"
+    );
+    let forwarded = seen.lock().unwrap()[0].clone();
+    assert!(
+        forwarded.starts_with("POST /api/v1/device/ai/v1/chat/completions HTTP/1.1"),
+        "{forwarded}"
+    );
+    assert!(!forwarded.contains("server-tower"), "{forwarded}");
+
+    // The server goes away: the request fails and nothing goes to the local model.
+    server.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let out = ask().await;
+    assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+    assert!(local_seen.lock().unwrap().is_empty());
 }

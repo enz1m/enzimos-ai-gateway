@@ -17,6 +17,8 @@ pub(crate) struct Endpoint {
     pub(crate) tls: bool,
     /// Path prefix without a trailing slash.
     pub(crate) path: String,
+    /// A paired server's CA and device identity files.
+    pub(crate) device: Option<(String, String)>,
 }
 
 impl Endpoint {
@@ -32,7 +34,14 @@ impl Endpoint {
             host: url.host,
             tls,
             path: url.path.trim_end_matches('/').to_owned(),
+            device: None,
         })
+    }
+
+    /// Pinned to a paired server, presenting this computer's certificate.
+    pub(crate) fn with_device(mut self, ca: String, identity: String) -> Self {
+        self.device = Some((ca, identity));
+        self
     }
 
     pub(crate) async fn connect(&self) -> Result<Box<dyn Stream>, Failure> {
@@ -45,7 +54,11 @@ impl Endpoint {
         Ok(Box::new(
             step(
                 15,
-                tokio_rustls::TlsConnector::from(tls_config()?).connect(name, tcp),
+                tokio_rustls::TlsConnector::from(match &self.device {
+                    Some((ca, identity)) => crate::server_tls(ca, identity)?,
+                    None => tls_config()?,
+                })
+                .connect(name, tcp),
             )
             .await?,
         ))
