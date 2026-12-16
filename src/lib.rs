@@ -230,6 +230,55 @@ fn local_provider(config: &Value, default: Value) -> Value {
         .map_or(default, |name| json!(name))
 }
 
+/// Whether a provider's configuration lists a capability such as `vision`.
+pub fn has_capability(provider: &Value, capability: &str) -> bool {
+    provider["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.contains(&json!(capability)))
+}
+
+/// Where a provider runs, as Settings shows it: on this computer, on a paired Server, or in the cloud.
+pub fn location(provider: &Value) -> &'static str {
+    match provider["kind"].as_str().unwrap_or_default() {
+        "local" => "device",
+        "enzimos-server" => "server",
+        _ => "cloud",
+    }
+}
+
+/// Hands-free requests go only to the provider the user chose for hands-free, which must see images; a cloud
+/// provider additionally needs the separate consent that screens leave the device. There is no default.
+///
+/// # Errors
+///
+/// The status and message to answer when no usable hands-free provider is chosen.
+pub fn route_handsfree(
+    config: &Value,
+    body: &mut Map<String, Value>,
+) -> Result<(), (u16, &'static str)> {
+    let name = config["handsfree_provider"]
+        .as_str()
+        .filter(|n| !n.is_empty());
+    let Some(name) = name else {
+        return Err((403, "choose a model source for hands-free in Settings"));
+    };
+    let provider = &config["providers"][name];
+    if provider.is_null() {
+        return Err((403, "the hands-free model source is no longer available"));
+    }
+    if !has_capability(provider, "vision") {
+        return Err((403, "the hands-free model source cannot see images"));
+    }
+    if location(provider) == "cloud" && config["handsfree_cloud_consent"] != json!(true) {
+        return Err((
+            403,
+            "hands-free needs your consent to send screens to this cloud provider",
+        ));
+    }
+    body.insert("provider".into(), json!(name));
+    Ok(())
+}
+
 /// Pick the configured provider; `provider` is removed from the request body.
 pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Result<Target, String> {
     if ![
@@ -559,8 +608,35 @@ impl Gateway {
             .map(|directory| Arc::new(chatgpt::Accounts::new(directory.to_path_buf())));
         let validator_config = config.clone();
         let validate: preferences::Validate = Box::new(move |value| {
-            if value.len() != 1 || !value.get("default_provider").is_some_and(Value::is_string) {
+            let known = [
+                "default_provider",
+                "handsfree_provider",
+                "handsfree_cloud_consent",
+            ];
+            if !value.get("default_provider").is_some_and(Value::is_string)
+                || value.keys().any(|key| !known.contains(&key.as_str()))
+            {
                 return Err("registered provider selection required".into());
+            }
+            match value.get("handsfree_provider") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(name)) if name.is_empty() => {}
+                Some(Value::String(name)) => {
+                    let provider = &validator_config["providers"][name.as_str()];
+                    if provider.is_null() {
+                        return Err("unknown provider".into());
+                    }
+                    if !has_capability(provider, "vision") {
+                        return Err("hands-free needs a provider that can see images".into());
+                    }
+                }
+                Some(_) => return Err("invalid hands-free provider".into()),
+            }
+            if value
+                .get("handsfree_cloud_consent")
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Err("invalid hands-free cloud consent".into());
             }
             // Credential and enabled checks are deferred so a broken cloud key cannot block local startup.
             let name = value["default_provider"].as_str().unwrap_or_default();
@@ -569,7 +645,11 @@ impl Gateway {
             }
             Ok(value)
         });
-        let defaults = json!({"default_provider": config.get("default_provider").cloned().unwrap_or(json!("local"))});
+        let defaults = json!({
+            "default_provider": config.get("default_provider").cloned().unwrap_or(json!("local")),
+            "handsfree_provider": "",
+            "handsfree_cloud_consent": false,
+        });
         let preferences =
             Preferences::new(defaults.as_object().unwrap().clone(), preferences, validate)
                 .map_err(|e| format!("{e:?}"))?;
@@ -617,7 +697,17 @@ impl Gateway {
 
     async fn client(&self, stream: UnixStream) {
         let clients = self.clients.fetch_add(1, Ordering::SeqCst) + 1;
-        let uid = stream.peer_cred().map(|c| c.uid()).ok();
+        let credentials = stream.peer_cred().ok();
+        let uid = credentials.as_ref().map(|c| c.uid());
+        // Only the Shell may say a request comes from hands-free; it opens such connections for the agent.
+        let shell = credentials
+            .and_then(|c| c.pid())
+            .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok())
+            .is_some_and(|exe| {
+                self.shell_executables()
+                    .iter()
+                    .any(|allowed| exe == Path::new(allowed))
+            });
         let (mut reader, mut writer) = stream.into_split();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = async {
@@ -627,7 +717,7 @@ impl Gateway {
             if uid != Some(self.uid) {
                 return Ok(Some((403, json!({"error": "peer UID refused"}))));
             }
-            self.handle(&mut reader, &mut writer, &started).await
+            self.handle(&mut reader, &mut writer, &started, shell).await
         }
         .await;
         let response = match result {
@@ -646,11 +736,23 @@ impl Gateway {
         self.clients.fetch_sub(1, Ordering::SeqCst);
     }
 
+    fn shell_executables(&self) -> Vec<String> {
+        self.base["shell_executables"].as_array().map_or_else(
+            || vec!["/usr/bin/enzimos-shell".into()],
+            |list| {
+                list.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            },
+        )
+    }
+
     async fn handle(
         &self,
         reader: &mut tokio::net::unix::OwnedReadHalf,
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         started: &Arc<std::sync::atomic::AtomicBool>,
+        shell: bool,
     ) -> Result<Option<(u16, Value)>, Failure> {
         let request = http::read_head(reader).await.map_err(|e| {
             if e == "connection closed" {
@@ -682,7 +784,7 @@ impl Gateway {
                 "/v1/providers" => {
                     let providers = config["providers"].as_object().map(|p| p.iter().map(|(id, p)| {
                         let local = p["kind"] == "local";
-                        json!({"id": id, "kind": p["kind"], "label": p.get("label").cloned().unwrap_or(Value::Null), "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": p.get("capabilities").cloned().unwrap_or(json!([]))})
+                        json!({"id": id, "kind": p["kind"], "label": p.get("label").cloned().unwrap_or(Value::Null), "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": p.get("capabilities").cloned().unwrap_or(json!([])), "location": location(p)})
                     }).collect::<Vec<_>>()).unwrap_or_default();
                     Ok(Some((200, json!({"providers": providers}))))
                 }
@@ -757,6 +859,18 @@ impl Gateway {
         };
         let config = self.config.lock().unwrap().clone();
         keyring::ensure(&config).await;
+        if shell && request.headers.get("x-enzimos-caller").map(String::as_str) == Some("handsfree")
+        {
+            if path != "/v1/chat/completions" {
+                return Ok(Some((
+                    403,
+                    json!({"error": "hands-free uses chat completions only"}),
+                )));
+            }
+            if let Err((status, message)) = route_handsfree(&config, &mut body) {
+                return Ok(Some((status, json!({"error": message}))));
+            }
+        }
         let target = route(&config, &mut body, path).map_err(Failure::Bad)?;
         // The client disconnecting cancels the provider request.
         let body = Value::Object(body);

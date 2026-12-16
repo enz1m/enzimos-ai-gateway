@@ -989,3 +989,90 @@ async fn paired_server_uses_the_device_certificate_and_never_falls_back() {
     assert!(out.starts_with("HTTP/1.1 503"), "{out}");
     assert!(local_seen.lock().unwrap().is_empty());
 }
+
+fn handsfree_config() -> Value {
+    json!({
+        "default_provider": "local",
+        "providers": {
+            "local": {"kind": "local", "socket": "/x"},
+            "tower": {"kind": "enzimos-server", "capabilities": ["chat", "vision"]},
+            "cloud": {"kind": "openai-compatible", "enabled": true, "base_url": "https://api.example.com/v1",
+                      "capabilities": ["chat", "vision"]},
+            "blind": {"kind": "openai-compatible", "enabled": true, "base_url": "https://api.example.com/v1",
+                      "capabilities": ["chat"]}
+        }
+    })
+}
+
+#[test]
+fn handsfree_has_no_default_and_needs_a_seeing_provider() {
+    let mut config = handsfree_config();
+    let mut body = Map::new();
+    assert_eq!(route_handsfree(&config, &mut body).unwrap_err().0, 403);
+
+    config["handsfree_provider"] = json!("blind");
+    assert!(
+        route_handsfree(&config, &mut body)
+            .unwrap_err()
+            .1
+            .contains("cannot see images")
+    );
+
+    config["handsfree_provider"] = json!("tower");
+    body.insert("provider".into(), json!("cloud"));
+    route_handsfree(&config, &mut body).unwrap();
+    assert_eq!(
+        body["provider"],
+        json!("tower"),
+        "the request cannot pick another provider"
+    );
+}
+
+#[test]
+fn handsfree_cloud_needs_its_own_consent() {
+    let mut config = handsfree_config();
+    config["handsfree_provider"] = json!("cloud");
+    let mut body = Map::new();
+    assert!(
+        route_handsfree(&config, &mut body)
+            .unwrap_err()
+            .1
+            .contains("consent")
+    );
+    config["handsfree_cloud_consent"] = json!(true);
+    route_handsfree(&config, &mut body).unwrap();
+    assert_eq!(body["provider"], json!("cloud"));
+}
+
+#[test]
+fn handsfree_preferences_are_validated() {
+    let dir = private_dir();
+    let gateway = Gateway::new(
+        handsfree_config(),
+        Some(&dir.path().join("preferences.json")),
+    )
+    .unwrap();
+    let mut preferences = gateway.preferences.lock().unwrap();
+    let base = preferences.snapshot()["revision"].clone();
+    let refused = preferences.commit(
+        json!({"schema_version": 1, "revision": base, "preferences": {"handsfree_provider": "blind"}})
+            .as_object()
+            .unwrap(),
+    );
+    assert!(refused.is_err());
+    let accepted = preferences.commit(
+        json!({"schema_version": 1, "revision": base, "preferences": {"handsfree_provider": "tower",
+                                                                  "handsfree_cloud_consent": false}})
+            .as_object()
+            .unwrap(),
+    );
+    assert!(accepted.is_ok(), "{accepted:?}");
+}
+
+#[test]
+fn providers_report_where_they_run() {
+    let config = handsfree_config();
+    assert_eq!(location(&config["providers"]["local"]), "device");
+    assert_eq!(location(&config["providers"]["tower"]), "server");
+    assert_eq!(location(&config["providers"]["cloud"]), "cloud");
+}
