@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-//! enzimos-ai-gateway --config FILE --socket PATH [--preferences FILE]
+//! enzimos-ai-gateway --config FILE --socket PATH [--preferences FILE] [--providers-dir DIR]
 use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let (mut config, mut socket, mut preferences) = (None, None, None);
+    let (mut config, mut socket, mut preferences, mut providers) = (None, None, None, None);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().cloned();
@@ -12,18 +12,22 @@ fn main() -> ExitCode {
             "--config" => config = value,
             "--socket" => socket = value,
             "--preferences" => preferences = value,
+            "--providers-dir" => providers = value,
             _ => return usage(),
         }
     }
     let (Some(config), Some(socket)) = (config, socket) else {
         return usage();
     };
-    let Ok(Ok(config)) =
+    let Ok(Ok(mut config)) =
         std::fs::read(&config).map(|raw| serde_json::from_slice::<serde_json::Value>(&raw))
     else {
         eprintln!("AI gateway: provider configuration unavailable");
         return ExitCode::FAILURE;
     };
+    if let Some(dir) = providers {
+        enzimos_ai_gateway::add_server_providers(&mut config, std::path::Path::new(&dir));
+    }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -66,6 +70,8 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: enzimos-ai-gateway --config FILE --socket PATH [--preferences FILE]");
+    eprintln!(
+        "usage: enzimos-ai-gateway --config FILE --socket PATH [--preferences FILE] [--providers-dir DIR]"
+    );
     ExitCode::from(2)
 }

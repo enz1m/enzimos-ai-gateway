@@ -64,6 +64,28 @@ The socket directory must be private and owned. The packaged user unit starts wi
 keyring. The gateway imports private legacy key and account files after the
 keyring is unlocked and removes the old files after verifying the stored secret.
 
+## Paired enzimOS Server
+
+An `enzimos-server` provider sends chat (and the local speech envelope) to a
+paired enzimOS Server's models:
+
+```json
+{"kind": "enzimos-server", "enabled": true, "label": "tower",
+ "base_url": "https://tower.local/api/v1/device/ai/v1",
+ "ca_file": "/run/user/1000/enzimos-server-link/ID/server-ca.pem",
+ "identity_file": "/run/user/1000/enzimos-server-link/ID/device.pem",
+ "capabilities": ["chat"]}
+```
+
+TLS trusts only the server's own CA, and the computer authenticates with the
+device certificate from pairing; both files are read on each connection.
+Server Link writes one such provider per paired server into the directory
+given by `--providers-dir` (the user unit uses
+`%E/enzimos/ai-providers.d`) and restarts the gateway. Only
+`enzimos-server` providers are read from there, names already in the main
+configuration are never replaced, and files other users could change are
+ignored. A failed server request is an error, never a local or cloud retry.
+
 ## Typed preference control
 
 `GET /v1/preferences` returns schema1, a content-derived `revision`, `persistent`

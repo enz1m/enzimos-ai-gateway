@@ -143,6 +143,9 @@ pub enum Target {
         tls: bool,
         path: String,
         headers: Vec<(String, String)>,
+        /// A paired enzimOS Server: its CA file and this computer's device
+        /// certificate with key, instead of the system roots and a key.
+        device: Option<(String, String)>,
     },
     /// A ChatGPT plan, through the signed-in account.
     ChatGpt {
@@ -281,6 +284,9 @@ pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Resul
             path: path.into(),
         });
     }
+    if kind == "enzimos-server" {
+        return server_target(provider, path);
+    }
     body.remove("conversation_id");
     if kind != "openai-compatible" {
         return Err("unsupported provider adapter".into());
@@ -329,7 +335,127 @@ pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Resul
         host: url.host,
         tls,
         headers,
+        device: None,
     })
+}
+
+/// A paired enzimOS Server: HTTPS pinned to its CA, authenticated with this
+/// computer's device certificate, which Server Link keeps up to date. Chat
+/// and the local speech format both pass through, because the server runs
+/// the same inference service.
+fn server_target(provider: &Value, path: &str) -> Result<Target, String> {
+    if provider.get("enabled") != Some(&json!(true)) {
+        return Err("server provider is disabled".into());
+    }
+    if path == "/v1/responses" {
+        return Err("provider endpoint unsupported".into());
+    }
+    let url = parse_url(provider["base_url"].as_str().unwrap_or_default())?;
+    if url.scheme != "https" || url.host.is_empty() {
+        return Err("server providers require HTTPS".into());
+    }
+    let (ca, identity) = server_files(provider)?;
+    Ok(Target::Remote {
+        port: url.port.unwrap_or(443),
+        path: format!(
+            "{}{}",
+            url.path.trim_end_matches('/'),
+            path.strip_prefix("/v1").unwrap_or(path)
+        ),
+        host: url.host,
+        tls: true,
+        headers: Vec::new(),
+        device: Some((ca, identity)),
+    })
+}
+
+fn server_files(provider: &Value) -> Result<(String, String), String> {
+    let file = |key: &str| {
+        provider[key]
+            .as_str()
+            .filter(|p| p.starts_with('/'))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("server provider {key} required"))
+    };
+    Ok((file("ca_file")?, file("identity_file")?))
+}
+
+/// TLS to a paired server: only its CA is trusted, and the device
+/// certificate is presented. Read on each connection, so a renewed
+/// certificate is used without a restart.
+pub(crate) fn server_tls(
+    ca_file: &str,
+    identity_file: &str,
+) -> Result<Arc<tokio_rustls::rustls::ClientConfig>, Failure> {
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let ca = std::fs::read(ca_file).map_err(|_| Failure::Unavailable)?;
+    let identity = std::fs::read(identity_file).map_err(|_| Failure::Unavailable)?;
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&ca) {
+        roots
+            .add(cert.map_err(|_| Failure::Unavailable)?)
+            .map_err(|_| Failure::Unavailable)?;
+    }
+    let chain = CertificateDer::pem_slice_iter(&identity)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Failure::Unavailable)?;
+    let key = PrivateKeyDer::from_pem_slice(&identity).map_err(|_| Failure::Unavailable)?;
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Failure::Unavailable)?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(|_| Failure::Unavailable)?;
+    Ok(Arc::new(config))
+}
+
+/// Adds the providers paired servers registered, one file each in `dir`.
+/// Only `enzimos-server` providers are taken, a name already configured is
+/// never replaced, and files another user could change are ignored.
+#[allow(unsafe_code, reason = "Linux syscall ABI (getuid).")]
+pub fn add_server_providers(config: &mut Value, dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    for file in files {
+        let Ok(meta) = std::fs::symlink_metadata(&file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            eprintln!(
+                "enzimos-ai-gateway: ignoring {}: not a private file",
+                file.display()
+            );
+            continue;
+        }
+        let Ok(Ok(added)) = std::fs::read(&file).map(|raw| serde_json::from_slice::<Value>(&raw))
+        else {
+            continue;
+        };
+        let Some(providers) = added["providers"].as_object() else {
+            continue;
+        };
+        for (name, provider) in providers {
+            if provider["kind"] != "enzimos-server" || config["providers"].get(name).is_some() {
+                continue;
+            }
+            if config["providers"].is_null() {
+                config["providers"] = json!({});
+            }
+            config["providers"][name] = provider.clone();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -556,7 +682,7 @@ impl Gateway {
                 "/v1/providers" => {
                     let providers = config["providers"].as_object().map(|p| p.iter().map(|(id, p)| {
                         let local = p["kind"] == "local";
-                        json!({"id": id, "kind": p["kind"], "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": p.get("capabilities").cloned().unwrap_or(json!([]))})
+                        json!({"id": id, "kind": p["kind"], "label": p.get("label").cloned().unwrap_or(Value::Null), "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": p.get("capabilities").cloned().unwrap_or(json!([]))})
                     }).collect::<Vec<_>>()).unwrap_or_default();
                     Ok(Some((200, json!({"providers": providers}))))
                 }
@@ -695,6 +821,21 @@ impl Gateway {
                         .await?,
                 )
             }
+            "enzimos-server" => {
+                if provider.get("enabled") != Some(&json!(true)) {
+                    return Err(Failure::Bad("server provider is disabled".into()));
+                }
+                let (ca, identity) = server_files(provider).map_err(Failure::Bad)?;
+                let endpoint =
+                    upstream::Endpoint::parse(provider["base_url"].as_str().unwrap_or_default())
+                        .map_err(Failure::Bad)?
+                        .with_device(ca, identity);
+                read(
+                    endpoint
+                        .fetch(&endpoint.request("GET", "/models", &[], None))
+                        .await?,
+                )
+            }
             _ => Err(Failure::Bad("unsupported provider adapter".into())),
         }
     }
@@ -729,15 +870,20 @@ impl Gateway {
                 tls,
                 path,
                 headers,
+                device,
             } => {
                 let tcp = step(15, TcpStream::connect((host.as_str(), *port))).await?;
                 let stream: Box<dyn Stream> = if *tls {
                     let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
                         .map_err(|_| Failure::Unavailable)?;
+                    let config = match device {
+                        Some((ca, identity)) => server_tls(ca, identity)?,
+                        None => tls_config()?,
+                    };
                     Box::new(
                         step(
                             15,
-                            tokio_rustls::TlsConnector::from(tls_config()?).connect(name, tcp),
+                            tokio_rustls::TlsConnector::from(config).connect(name, tcp),
                         )
                         .await?,
                     )
