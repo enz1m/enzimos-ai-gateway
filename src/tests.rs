@@ -265,6 +265,28 @@ async fn start(config: Value, dir: &Path, preferences: bool) -> PathBuf {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn advertised_capabilities_match_cloud_routing_defaults() {
+    let dir = private_dir();
+    let mut c = config("/run/local.sock", "https://example.com/v1");
+    c["providers"]["cloud"]
+        .as_object_mut()
+        .unwrap()
+        .remove("capabilities");
+    let mut chat = body(json!({"provider":"cloud","reasoning_effort":"low"}));
+    route(&c, &mut chat, "/v1/chat/completions").unwrap();
+    assert_eq!(chat["reasoning_effort"], "low");
+    let socket = start(c, dir.path(), false).await;
+    let result = reply(&request(&socket, "GET /v1/providers HTTP/1.1\r\n\r\n".into()).await);
+    let cloud = result["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "cloud")
+        .unwrap();
+    assert_eq!(cloud["capabilities"], json!(["chat"]));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn stream_relay_strips_routing_fields() {
     let dir = private_dir();
     let local = dir.path().join("local.sock");
@@ -577,7 +599,7 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     };
     let (api, api_seen) = fake_http(|_, path, _| {
         if path.ends_with("/models") {
-            return json_reply(&json!({"models": [{"slug": "gpt-a", "visibility": "list"}, {"slug": "hidden", "visibility": "hide"}]}));
+            return json_reply(&json!({"models": [{"slug": "gpt-a", "visibility": "list","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],"default_reasoning_level":"low"}, {"slug": "hidden", "visibility": "hide"}]}));
         }
         let events = [json!({"type": "response.output_text.delta", "delta": "Hi"}), json!({"type": "response.completed"})]
             .iter()
@@ -673,6 +695,9 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         (&json!(true), &json!("ann@example.org")),
         "{status}"
     );
+    assert_eq!(status["account_known"], true);
+    let catalogue_id = status["catalogue_id"].as_str().unwrap().to_owned();
+    assert!(catalogue_id.starts_with("urn:uuid:"));
     assert_eq!(status["waiting"], false);
     assert!(status["authorize_url"].is_null());
     let exchange = auth_seen
@@ -701,7 +726,7 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         "rt1"
     );
 
-    let chat = json!({"provider": "chatgpt", "model": "gpt-a", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+    let chat = json!({"provider": "chatgpt", "model": "gpt-a", "reasoning_effort":"high", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
     let out = request(&socket, post("/v1/chat/completions", &chat)).await;
     assert!(
         out.contains("\"content\":\"Hi\"") && out.ends_with("data: [DONE]\n\n"),
@@ -712,10 +737,9 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         (sent.1.as_str(), sent.2["authorization"].as_str()),
         ("/v1/responses", "Bearer at1")
     );
-    assert_eq!(
-        serde_json::from_str::<Value>(&sent.3).unwrap()["store"],
-        false
-    );
+    let body = serde_json::from_str::<Value>(&sent.3).unwrap();
+    assert_eq!(body["store"], false);
+    assert_eq!(body["reasoning"], json!({"effort":"high"}));
 
     let mut saved = load(account_secret().await.unwrap().unwrap());
     saved["expires_at"] = json!(0);
@@ -728,7 +752,10 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         .await
         .unwrap();
     let models = reply(&request(&socket, "GET /v1/models HTTP/1.1\r\n\r\n".into()).await);
-    assert_eq!(models["data"], json!([{"id": "gpt-a", "object": "model"}]));
+    assert_eq!(
+        models["data"],
+        json!([{"id":"gpt-a","object":"model","supported_reasoning_levels":["low","high"],"default_reasoning_level":"low"}])
+    );
     assert_eq!(
         api_seen.lock().unwrap().last().unwrap().2["authorization"],
         "Bearer at2"
@@ -777,6 +804,10 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         .await,
     );
     assert_eq!(out, json!({"signed_in": false, "revoked": true}));
+    let signed_out = reply(&request(&socket, status_request()).await);
+    assert_eq!(signed_out["account_known"], true);
+    assert_eq!(signed_out["signed_in"], false);
+    assert!(signed_out["catalogue_id"].is_null());
     assert!(account_secret().await.unwrap().is_none());
     let revoked = auth_seen
         .lock()

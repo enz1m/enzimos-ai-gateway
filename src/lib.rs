@@ -556,7 +556,11 @@ impl Gateway {
                 "/v1/providers" => {
                     let providers = config["providers"].as_object().map(|p| p.iter().map(|(id, p)| {
                         let local = p["kind"] == "local";
-                        json!({"id": id, "kind": p["kind"], "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": p.get("capabilities").cloned().unwrap_or(json!([]))})
+                        // Use the same implicit chat capability as the request router.
+                        let capabilities = p.get("capabilities").cloned().unwrap_or_else(|| {
+                            if p["kind"] == "openai-compatible" {json!(["chat"])} else {json!([])}
+                        });
+                        json!({"id": id, "kind": p["kind"], "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": capabilities})
                     }).collect::<Vec<_>>()).unwrap_or_default();
                     Ok(Some((200, json!({"providers": providers}))))
                 }

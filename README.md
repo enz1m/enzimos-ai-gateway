@@ -53,7 +53,12 @@ have not been validated; fixture success is not a claim of supported account acc
 
 `GET /v1/models[?provider=NAME]` lists a provider's models (default: the selected
 one): the local runtime's list, an OpenAI-compatible endpoint's `/models`, or the
-plan models with `visibility: list`.
+plan models with `visibility: list`. For plan models, the gateway returns
+`supported_reasoning_levels` as effort strings and includes
+`default_reasoning_level` when the advertised default is in that list.
+On chat requests, `reasoning_effort` passes through to compatible APIs and
+maps to `reasoning.effort` for ChatGPT. Omitting it leaves the provider in
+control.
 
 ```sh
 enzimos-ai-gateway --config /path/providers.json \

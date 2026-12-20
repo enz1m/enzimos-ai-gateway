@@ -20,7 +20,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -155,6 +155,9 @@ pub(crate) struct Accounts {
     /// Serializes refreshes: refresh tokens rotate.
     lock: tokio::sync::Mutex<()>,
     sign_in: tokio::sync::Mutex<SignIn>,
+    // Model requests run without the keyring lock. Reject replies that cross
+    // a sign-out or a new login while the upstream request is outstanding.
+    generation: AtomicU64,
 }
 
 impl Accounts {
@@ -163,6 +166,7 @@ impl Accounts {
             file: directory.join("chatgpt-account.json"),
             lock: tokio::sync::Mutex::new(()),
             sign_in: tokio::sync::Mutex::default(),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -212,6 +216,8 @@ impl Accounts {
         };
         json!({
             "signed_in": account["refresh_token"].is_string(),
+            "account_known": keyring_error.is_none(),
+            "catalogue_id": account["catalogue_id"],
             "email": account["email"],
             "waiting": sign_in.pending.is_some(),
             "authorize_url": sign_in.pending.as_ref().map(|(url, _)| url),
@@ -369,6 +375,7 @@ impl Accounts {
         let _guard = self.lock.lock().await;
         let mut account = json!({
             "host_id": flow.host_id,
+            "catalogue_id": host_id(None, None)?,
             "client_id": client_id,
             "email": id["email"],
             "id_token": tokens["id_token"],
@@ -378,7 +385,9 @@ impl Accounts {
             let keyring = crate::keyring::Keyring::open().await?;
             self.store(&keyring, &account).await
         })
-        .await
+        .await?;
+        self.generation.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// A current access token, refreshed when it is about to expire.
@@ -424,6 +433,7 @@ impl Accounts {
                     keyring.delete(crate::keyring::ACCOUNT_SCHEMA, "chatgpt"),
                 )
                 .await;
+                self.generation.fetch_add(1, Ordering::Release);
                 return Err(Failure::Bad(
                     "the ChatGPT sign-in has expired; sign in again in Settings".into(),
                 ));
@@ -458,11 +468,13 @@ impl Accounts {
             revoked = revoke(&provider, token, client_id).await.is_ok();
         }
         crate::keyring::bounded(keyring.delete(crate::keyring::ACCOUNT_SCHEMA, "chatgpt")).await?;
+        self.generation.fetch_add(1, Ordering::Release);
         Ok(json!({"signed_in": false, "revoked": revoked}))
     }
 
     /// The models the plan offers (`visibility: list`), as `/v1/models` lists them.
     pub(crate) async fn models(&self, config: &Value) -> Result<Value, Failure> {
+        let generation = self.generation.load(Ordering::Acquire);
         let token = self.access_token(config).await?;
         let provider = Provider::new(config).map_err(Failure::Bad)?;
         let request = provider.api.request(
@@ -475,15 +487,17 @@ impl Accounts {
         if status != 200 {
             return Err(Failure::Unavailable);
         }
+        if generation != self.generation.load(Ordering::Acquire) {
+            return Err(Failure::Unavailable);
+        }
         let listed: Value = serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
         let models = listed["models"]
             .as_array()
             .or_else(|| listed["data"].as_array())
-            .into_iter()
-            .flatten()
+            .ok_or(Failure::Unavailable)?
+            .iter()
             .filter(|m| m.get("visibility").is_none_or(|v| v == "list"))
-            .filter_map(|m| m["slug"].as_str().or_else(|| m["id"].as_str()))
-            .map(|slug| json!({"id": slug, "object": "model"}))
+            .filter_map(plan_model)
             .collect::<Vec<_>>();
         Ok(json!({"object": "list", "data": models}))
     }
@@ -725,6 +739,31 @@ async fn page(stream: &mut tokio::net::TcpStream, status: u16, text: &str) -> st
     stream.shutdown().await
 }
 
+fn plan_model(model: &Value) -> Option<Value> {
+    let id = model["slug"].as_str().or_else(|| model["id"].as_str())?;
+    let mut entry = json!({"id":id, "object":"model"});
+    if let Some(name) = model["display_name"]
+        .as_str()
+        .or_else(|| model["name"].as_str())
+    {
+        entry["name"] = json!(name);
+    }
+    if let Some(levels) = model["supported_reasoning_levels"].as_array() {
+        let levels: Vec<_> = levels
+            .iter()
+            .filter_map(|v| v["effort"].as_str().or_else(|| v.as_str()))
+            .collect();
+        if let Some(default) = model["default_reasoning_level"]
+            .as_str()
+            .filter(|v| levels.contains(v))
+        {
+            entry["default_reasoning_level"] = json!(default);
+        }
+        entry["supported_reasoning_levels"] = json!(levels);
+    }
+    Some(entry)
+}
+
 /// A Chat Completions request as a plan Responses request: system messages
 /// become `instructions`, tools one namespace, and the request is streamed
 /// and not stored, as plan use requires.
@@ -788,6 +827,16 @@ pub(crate) fn responses_body(chat: &Value) -> Result<Value, String> {
     }
     let mut request = Map::new();
     request.insert("model".into(), json!(model));
+    if let Some(effort) = chat.get("reasoning_effort") {
+        let value = effort
+            .as_str()
+            .filter(|v| {
+                (1..=32).contains(&v.len())
+                    && v.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            })
+            .ok_or("invalid reasoning effort")?;
+        request.insert("reasoning".into(), json!({"effort": value}));
+    }
     if !instructions.is_empty() {
         request.insert("instructions".into(), json!(instructions.join("\n\n")));
     }
@@ -917,6 +966,29 @@ mod tests {
             assert_eq!(host_id(Some(&id), Some(saved))?, id);
         }
         Ok(())
+    }
+
+    #[test]
+    fn plan_effort_round_trips_only_when_advertised_and_requested() {
+        let model = plan_model(&json!({"slug":"m","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],"default_reasoning_level":"high"})).unwrap();
+        assert_eq!(model["supported_reasoning_levels"], json!(["low", "high"]));
+        assert_eq!(model["default_reasoning_level"], "high");
+        assert!(
+            plan_model(&json!({"id":"plain"}))
+                .unwrap()
+                .get("supported_reasoning_levels")
+                .is_none()
+        );
+        let mut chat =
+            json!({"model":"m","stream":true,"messages":[{"role":"user","content":"hello"}]});
+        assert!(responses_body(&chat).unwrap().get("reasoning").is_none());
+        chat["reasoning_effort"] = json!("high");
+        assert_eq!(
+            responses_body(&chat).unwrap()["reasoning"],
+            json!({"effort":"high"})
+        );
+        chat["reasoning_effort"] = json!({});
+        assert!(responses_body(&chat).is_err());
     }
 
     #[test]
