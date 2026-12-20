@@ -169,6 +169,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "uuid",
  "zbus",
 ]
 

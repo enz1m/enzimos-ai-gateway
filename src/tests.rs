@@ -590,16 +590,13 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         "auth_url": auth, "api_url": format!("{api}/v1")}}});
     let socket = start(config, dir.path(), true).await;
 
-    let begun = reply(
-        &request(
-            &socket,
-            post(
-                "/v1/accounts/chatgpt/login",
-                &json!({"provider": "chatgpt"}),
-            ),
+    let login = || {
+        post(
+            "/v1/accounts/chatgpt/login",
+            &json!({"provider": "chatgpt"}),
         )
-        .await,
-    );
+    };
+    let begun = reply(&request(&socket, login()).await);
     let url = begun["authorize_url"].as_str().unwrap();
     assert!(
         url.starts_with(&format!("{auth}/api/accounts/authorize?")),
@@ -607,6 +604,7 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     );
     let pairs = upstream::query(url.split_once('?').unwrap().1);
     assert_eq!(pairs["client_id"], "dynamic_agent_client");
+    assert!(pairs["ext_agent_host_id"].starts_with("urn:uuid:"), "{url}");
     assert_eq!(pairs["agent_name_hint"], "enzimOS");
     assert_eq!(pairs["resource"], "https://api.openai.com/v1");
     assert!(pairs["scope"].contains("chatgpt.tokens.use.direct"));
@@ -723,6 +721,12 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     assert_eq!(upstream::query(&revoked)["token"], "rt2");
     let out = request(&socket, post("/v1/chat/completions", &chat)).await;
     assert!(out.contains("sign in to ChatGPT"), "{out}");
+
+    let again = reply(&request(&socket, login()).await);
+    let url = again["authorize_url"].as_str().unwrap();
+    let next = upstream::query(url.split_once('?').unwrap().1);
+    assert_eq!(next["ext_agent_host_id"], pairs["ext_agent_host_id"]);
+    assert_ne!(next["state"], pairs["state"]);
 }
 
 #[tokio::test(flavor = "current_thread")]

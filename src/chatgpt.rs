@@ -3,8 +3,8 @@
 //!
 //! Sign-in is the documented public-client flow: dynamic registration on the
 //! first sign-in (`dynamic_agent_client`), PKCE, and a loopback callback on
-//! 127.0.0.1. Tokens live in one private file in the gateway's state folder and
-//! never leave this process. The ID token comes straight from the token
+//! 127.0.0.1. Tokens live in the user's keyring and never leave this process.
+//! The ID token comes straight from the token
 //! endpoint over TLS, so its claims are checked without a signature check
 //! (OpenID Connect Core 3.1.3.7); it only names the account.
 //!
@@ -46,13 +46,35 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn random(bytes: usize) -> Result<String, String> {
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     use ring::rand::SecureRandom;
-    let mut buffer = vec![0u8; bytes];
+    let mut buffer = [0; N];
     ring::rand::SystemRandom::new()
         .fill(&mut buffer)
         .map_err(|_| "no system randomness".to_owned())?;
-    Ok(base64url(&buffer))
+    Ok(buffer)
+}
+
+fn valid_host_id(value: &str) -> bool {
+    uuid::Uuid::try_parse(value).is_ok_and(|id| {
+        id.get_version() == Some(uuid::Version::Random)
+            && id.get_variant() == uuid::Variant::RFC4122
+            && id.urn().to_string().eq_ignore_ascii_case(value)
+    })
+}
+
+fn host_id(saved: Option<&str>, account: Option<&str>) -> Result<String, String> {
+    if let Some(id) = saved
+        .into_iter()
+        .chain(account)
+        .find(|id| valid_host_id(id))
+    {
+        return Ok(id.to_owned());
+    }
+    Ok(uuid::Builder::from_random_bytes(random_bytes()?)
+        .into_uuid()
+        .urn()
+        .to_string())
 }
 
 fn base64url(data: &[u8]) -> String {
@@ -201,17 +223,23 @@ impl Accounts {
             return Err("a ChatGPT sign-in is already waiting".into());
         }
         let started = async {
-            let mut account = {
+            let (account, host_id) = {
                 let _guard = self.lock.lock().await;
                 crate::keyring::bounded(async {
                     let keyring = crate::keyring::Keyring::open().await?;
-                    self.load(&keyring).await
+                    let account = self.load(&keyring).await?;
+                    // The installation ID must outlive cancelled attempts and account removal.
+                    const HOST_SCHEMA: &str = "dev.enzim.AIProvider.Host";
+                    let raw = keyring.read(HOST_SCHEMA, "chatgpt").await?;
+                    let saved = raw.as_deref().and_then(|b| std::str::from_utf8(b).ok());
+                    let id = host_id(saved, account["host_id"].as_str())?;
+                    if saved != Some(&id) {
+                        keyring.write(HOST_SCHEMA, "chatgpt", id.as_bytes()).await?;
+                    }
+                    Ok((account, id))
                 })
                 .await?
             };
-            if !account["host_id"].is_string() {
-                account["host_id"] = json!(random(16)?);
-            }
             // Only the port of the registered callback may change later.
             let listener = match TcpListener::bind(("127.0.0.1", PORT)).await {
                 Ok(listener) => listener,
@@ -224,11 +252,12 @@ impl Accounts {
                 .map_err(|_| "no loopback port".to_owned())?
                 .port();
             let redirect = format!("http://127.0.0.1:{port}{CALLBACK}");
-            let verifier = random(32)?;
+            let verifier = base64url(&random_bytes::<32>()?);
             let challenge = base64url(
                 ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref(),
             );
-            let (state, nonce) = (random(16)?, random(16)?);
+            let state = base64url(&random_bytes::<16>()?);
+            let nonce = base64url(&random_bytes::<16>()?);
             let registered = account["client_id"].as_str().map(str::to_owned);
             let mut pairs = vec![
                 (
@@ -237,10 +266,7 @@ impl Accounts {
                         .clone()
                         .unwrap_or_else(|| "dynamic_agent_client".into()),
                 ),
-                (
-                    "ext_agent_host_id",
-                    account["host_id"].as_str().unwrap_or_default().to_owned(),
-                ),
+                ("ext_agent_host_id", host_id.clone()),
                 ("response_type", "code".into()),
                 ("redirect_uri", redirect.clone()),
                 ("scope", SCOPE.into()),
@@ -277,7 +303,7 @@ impl Accounts {
                     state,
                     nonce,
                     registered,
-                    host_id: account["host_id"].as_str().unwrap_or_default().into(),
+                    host_id,
                 },
             ))
         }
@@ -879,6 +905,26 @@ pub(crate) mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_in_reuses_uuid_urns_and_replaces_legacy_host_ids() -> Result<(), String> {
+        let saved = "urn:uuid:76811235-3391-4aae-ad64-2b79655f0b49";
+        assert_eq!(host_id(None, Some(saved))?, saved);
+        for old in [
+            None,
+            Some("AAAAAAAAAAAAAAAAAAAAAA"),
+            Some("76811235-3391-4aae-ad64-2b79655f0b49"),
+            Some("urn:uuid:00000000-0000-0000-0000-000000000000"),
+            Some("urn:uuid:76811235-3391-4aae-0d64-2b79655f0b49"),
+        ] {
+            let id = host_id(None, old)?;
+            assert!(id.starts_with("urn:uuid:"), "{id}");
+            assert_eq!(id.len(), 45);
+            assert_ne!(Some(id.as_str()), old);
+            assert_eq!(host_id(Some(&id), Some(saved))?, id);
+        }
+        Ok(())
+    }
 
     #[test]
     fn chat_requests_become_plan_responses_requests() {
