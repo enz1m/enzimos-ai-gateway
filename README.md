@@ -30,9 +30,9 @@ on `127.0.0.1:1455` (another free port when that one is taken). No client ID or
 secret is shipped, and no other program's auth cache is read.
 
 - `POST /v1/accounts/chatgpt/login` `{"provider": NAME}` returns `authorize_url`
-  for the browser; the callback and code exchange finish in the gateway.
+  for the browser. Starting again cancels the previous callback and replaces its link.
 - `GET /v1/accounts/chatgpt` returns `signed_in`, `email`, `waiting` and the last
-  sign-in `error`.
+  sign-in `error`. While waiting, `authorize_url` holds the current browser link.
 - `POST /v1/accounts/chatgpt/logout` `{"provider": NAME}` revokes the refresh
   token (the discovery document's `revocation_endpoint`) and forgets the tokens.
 

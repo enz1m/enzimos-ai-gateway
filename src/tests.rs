@@ -596,6 +596,17 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
             &json!({"provider": "chatgpt"}),
         )
     };
+    let status_request = || "GET /v1/accounts/chatgpt HTTP/1.1\r\n\r\n".into();
+    let first = reply(&request(&socket, login()).await);
+    let first_url = first["authorize_url"].as_str().unwrap();
+    let old = upstream::query(first_url.split_once('?').unwrap().1);
+    let old_address = old["redirect_uri"]
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap()
+        .0;
+    let mut abandoned = tokio::net::TcpStream::connect(old_address).await.unwrap();
     let begun = reply(&request(&socket, login()).await);
     let url = begun["authorize_url"].as_str().unwrap();
     assert!(
@@ -603,6 +614,19 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         "{url}"
     );
     let pairs = upstream::query(url.split_once('?').unwrap().1);
+    let pending = reply(&request(&socket, status_request()).await);
+    assert_eq!(pending["waiting"], true);
+    assert_eq!(pending["authorize_url"], url);
+    for key in ["state", "nonce", "code_challenge"] {
+        assert_ne!(old[key], pairs[key]);
+    }
+    let closed = tokio::time::timeout(Duration::from_secs(2), abandoned.read_u8())
+        .await
+        .unwrap();
+    assert!(
+        closed.is_err(),
+        "previous callback connection remained open"
+    );
     assert_eq!(pairs["client_id"], "dynamic_agent_client");
     assert!(pairs["ext_agent_host_id"].starts_with("urn:uuid:"), "{url}");
     assert_eq!(pairs["agent_name_hint"], "enzimOS");
@@ -614,6 +638,19 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         .unwrap()
         .split_once('/')
         .unwrap();
+    let mut stale = tokio::net::TcpStream::connect(callback.0).await.unwrap();
+    let expired = format!(
+        "GET /{}?code=old&state={} HTTP/1.1\r\nHost: x\r\n\r\n",
+        callback.1, old["state"]
+    );
+    stale.write_all(expired.as_bytes()).await.unwrap();
+    let mut rejected = String::new();
+    stale.read_to_string(&mut rejected).await.unwrap();
+    assert!(rejected.starts_with("HTTP/1.1 400"), "{rejected}");
+    assert_eq!(
+        reply(&request(&socket, status_request()).await)["authorize_url"],
+        url
+    );
     let mut browser = tokio::net::TcpStream::connect(callback.0).await.unwrap();
     let back = format!(
         "GET /{}?code=c0de&state={}&client_id=oaiapp_1 HTTP/1.1\r\nHost: x\r\n\r\n",
@@ -625,7 +662,7 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     assert!(page.contains("Signed in"), "{page}");
     let mut status = Value::Null;
     for _ in 0..100 {
-        status = reply(&request(&socket, "GET /v1/accounts/chatgpt HTTP/1.1\r\n\r\n".into()).await);
+        status = reply(&request(&socket, status_request()).await);
         if status["signed_in"] == true {
             break;
         }
@@ -636,6 +673,8 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         (&json!(true), &json!("ann@example.org")),
         "{status}"
     );
+    assert_eq!(status["waiting"], false);
+    assert!(status["authorize_url"].is_null());
     let exchange = auth_seen
         .lock()
         .unwrap()
@@ -697,6 +736,35 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
     let saved = load(account_secret().await.unwrap().unwrap());
     assert_eq!(saved["refresh_token"], "rt2");
     assert!(!account.exists());
+
+    assert!(saved["id_token"].is_string());
+    let reauth = reply(&request(&socket, login()).await);
+    let status = reply(&request(&socket, status_request()).await);
+    assert_eq!(status["authorize_url"], reauth["authorize_url"]);
+    for response in [&reauth, &status] {
+        let url = response["authorize_url"].as_str().unwrap();
+        let query = upstream::query(url.split_once('?').unwrap().1);
+        assert_eq!(query["client_id"], "oaiapp_1");
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert_eq!(query["code_challenge"].len(), 43);
+        assert_ne!(query["code_challenge"], pairs["code_challenge"]);
+        for key in [
+            "id_token_hint",
+            "login_hint",
+            "id_token",
+            "access_token",
+            "refresh_token",
+            "code_verifier",
+        ] {
+            assert!(!query.contains_key(key), "unexpected {key} in browser link");
+        }
+        for key in ["id_token", "access_token", "refresh_token", "email"] {
+            assert!(
+                !query.values().any(|value| saved[key] == *value),
+                "leaked {key}"
+            );
+        }
+    }
 
     let out = reply(
         &request(

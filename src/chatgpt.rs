@@ -143,14 +143,18 @@ impl Provider {
     }
 }
 
+#[derive(Default)]
+struct SignIn {
+    pending: Option<(String, tokio::task::JoinHandle<()>)>,
+    error: Option<String>,
+}
+
 /// The signed-in account and the sign-in in progress.
 pub(crate) struct Accounts {
     file: PathBuf,
     /// Serializes refreshes: refresh tokens rotate.
     lock: tokio::sync::Mutex<()>,
-    /// The sign-in in progress (`Some(None)`) or how the last one failed.
-    attempt: std::sync::Mutex<Option<Option<String>>>,
-    waiting: AtomicBool,
+    sign_in: tokio::sync::Mutex<SignIn>,
 }
 
 impl Accounts {
@@ -158,8 +162,7 @@ impl Accounts {
         Self {
             file: directory.join("chatgpt-account.json"),
             lock: tokio::sync::Mutex::new(()),
-            attempt: std::sync::Mutex::new(None),
-            waiting: AtomicBool::new(false),
+            sign_in: tokio::sync::Mutex::default(),
         }
     }
 
@@ -196,6 +199,7 @@ impl Accounts {
     }
 
     pub(crate) async fn status(&self) -> Value {
+        let sign_in = self.sign_in.lock().await;
         let _guard = self.lock.lock().await;
         let result = crate::keyring::bounded(async {
             let keyring = crate::keyring::Keyring::open().await?;
@@ -206,12 +210,12 @@ impl Accounts {
             Ok(account) => (account, None),
             Err(error) => (Value::Null, Some(error)),
         };
-        let attempt = self.attempt.lock().map(|a| a.clone()).unwrap_or_default();
         json!({
             "signed_in": account["refresh_token"].is_string(),
             "email": account["email"],
-            "waiting": self.waiting.load(Ordering::SeqCst),
-            "error": keyring_error.or_else(|| attempt.flatten()),
+            "waiting": sign_in.pending.is_some(),
+            "authorize_url": sign_in.pending.as_ref().map(|(url, _)| url),
+            "error": keyring_error.as_ref().or(sign_in.error.as_ref()),
         })
     }
 
@@ -219,10 +223,14 @@ impl Accounts {
     /// the user opens. The flow finishes in the background.
     pub(crate) async fn begin(self: &Arc<Self>, config: &Value) -> Result<Value, String> {
         let provider = Provider::new(config)?;
-        if self.waiting.swap(true, Ordering::SeqCst) {
-            return Err("a ChatGPT sign-in is already waiting".into());
+        let mut sign_in = self.sign_in.lock().await;
+        if let Some((_, task)) = sign_in.pending.take() {
+            // Wait for the old listener and verifier to drop before reusing the port.
+            task.abort();
+            let _ = task.await;
         }
-        let started = async {
+        sign_in.error = None;
+        let (listener, url, flow) = {
             let (account, host_id) = {
                 let _guard = self.lock.lock().await;
                 crate::keyring::bounded(async {
@@ -259,6 +267,7 @@ impl Accounts {
             let state = base64url(&random_bytes::<16>()?);
             let nonce = base64url(&random_bytes::<16>()?);
             let registered = account["client_id"].as_str().map(str::to_owned);
+            // The browser link can be copied. Keep identity hints and credentials out of it.
             let mut pairs = vec![
                 (
                     "client_id",
@@ -279,11 +288,6 @@ impl Accounts {
             if registered.is_none() {
                 pairs.push(("agent_name_hint", "enzimOS".into()));
             }
-            for (key, field) in [("login_hint", "email"), ("id_token_hint", "id_token")] {
-                if let (Some(_), Some(value)) = (&registered, account[field].as_str()) {
-                    pairs.push((key, value.to_owned()));
-                }
-            }
             let borrowed = pairs
                 .iter()
                 .map(|(k, v)| (*k, v.as_str()))
@@ -293,7 +297,7 @@ impl Accounts {
                 provider.issuer,
                 upstream::form(&borrowed)
             );
-            Ok::<_, String>((
+            (
                 listener,
                 url,
                 Flow {
@@ -305,21 +309,10 @@ impl Accounts {
                     registered,
                     host_id,
                 },
-            ))
-        }
-        .await;
-        let (listener, url, flow) = match started {
-            Ok(started) => started,
-            Err(error) => {
-                self.waiting.store(false, Ordering::SeqCst);
-                return Err(error);
-            }
+            )
         };
-        if let Ok(mut attempt) = self.attempt.lock() {
-            *attempt = Some(None);
-        }
         let accounts = Arc::clone(self);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let result = match tokio::time::timeout(
                 Duration::from_secs(600),
                 callback(&listener, &flow.state),
@@ -330,11 +323,11 @@ impl Accounts {
                 Ok(Err(error)) => Err(error),
                 Err(_) => Err("the sign-in was not finished in time".into()),
             };
-            if let Ok(mut attempt) = accounts.attempt.lock() {
-                *attempt = Some(result.err());
-            }
-            accounts.waiting.store(false, Ordering::SeqCst);
+            let mut sign_in = accounts.sign_in.lock().await;
+            sign_in.pending = None;
+            sign_in.error = result.err();
         });
+        sign_in.pending = Some((url.clone(), task));
         Ok(json!({"authorize_url": url}))
     }
 
