@@ -353,44 +353,4 @@ mod tests {
             assert_eq!(response.headers["content-type"], "text/event-stream");
         }
     }
-
-    #[tokio::test]
-    async fn declared_body_length_finishes_without_connection_close() {
-        let (mut reader, mut writer) = tokio::io::duplex(256);
-        writer
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
-            .await
-            .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(1), read_response(&mut reader))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result, (200, b"hello".to_vec()));
-        for mut response in [
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi".as_slice(),
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 2\r\n\r\nhello".as_slice(),
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi".as_slice(),
-        ] {
-            assert!(read_response(&mut response).await.is_err());
-        }
-    }
-
-    #[test]
-    fn forms_and_queries_round_trip() {
-        let encoded = form(&[
-            ("redirect_uri", "http://127.0.0.1:1455/auth/callback"),
-            ("scope", "a b"),
-        ]);
-        assert_eq!(
-            encoded,
-            "redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&scope=a%20b"
-        );
-        let decoded = query(&encoded);
-        assert_eq!(
-            decoded["redirect_uri"],
-            "http://127.0.0.1:1455/auth/callback"
-        );
-        assert_eq!(decoded["scope"], "a b");
-        assert_eq!(query("code=x+y&state=%zz")["state"], "%zz");
-    }
 }

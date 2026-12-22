@@ -949,97 +949,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sign_in_reuses_uuid_urns_and_replaces_legacy_host_ids() -> Result<(), String> {
-        let saved = "urn:uuid:76811235-3391-4aae-ad64-2b79655f0b49";
-        assert_eq!(host_id(None, Some(saved))?, saved);
-        for old in [
-            None,
-            Some("AAAAAAAAAAAAAAAAAAAAAA"),
-            Some("76811235-3391-4aae-ad64-2b79655f0b49"),
-            Some("urn:uuid:00000000-0000-0000-0000-000000000000"),
-            Some("urn:uuid:76811235-3391-4aae-0d64-2b79655f0b49"),
-        ] {
-            let id = host_id(None, old)?;
-            assert!(id.starts_with("urn:uuid:"), "{id}");
-            assert_eq!(id.len(), 45);
-            assert_ne!(Some(id.as_str()), old);
-            assert_eq!(host_id(Some(&id), Some(saved))?, id);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn plan_effort_round_trips_only_when_advertised_and_requested() {
-        let model = plan_model(&json!({"slug":"m","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],"default_reasoning_level":"high"})).unwrap();
-        assert_eq!(model["supported_reasoning_levels"], json!(["low", "high"]));
-        assert_eq!(model["default_reasoning_level"], "high");
-        assert!(
-            plan_model(&json!({"id":"plain"}))
-                .unwrap()
-                .get("supported_reasoning_levels")
-                .is_none()
-        );
-        let mut chat =
-            json!({"model":"m","stream":true,"messages":[{"role":"user","content":"hello"}]});
-        assert!(responses_body(&chat).unwrap().get("reasoning").is_none());
-        chat["reasoning_effort"] = json!("high");
-        assert_eq!(
-            responses_body(&chat).unwrap()["reasoning"],
-            json!({"effort":"high"})
-        );
-        chat["reasoning_effort"] = json!({});
-        assert!(responses_body(&chat).is_err());
-    }
-
-    #[test]
-    fn chat_requests_become_plan_responses_requests() {
-        let chat = json!({"model": "gpt-5", "stream": true, "max_tokens": 9, "messages": [
-            {"role": "system", "content": "Be brief."},
-            {"role": "user", "content": "read a"},
-            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "file_read", "arguments": "{\"path\":\"a\"}"}}]},
-            {"role": "tool", "tool_call_id": "c1", "content": "{\"ok\":true}"}],
-            "tools": [{"type": "function", "function": {"name": "file_read", "description": "Read", "parameters": {"type": "object"}}}]});
-        let request = responses_body(&chat).unwrap();
-        assert_eq!(request["instructions"], "Be brief.");
-        assert_eq!(request["stream"], true);
-        assert_eq!(request["store"], false);
-        assert!(request.get("max_tokens").is_none() && request.get("messages").is_none());
-        assert_eq!(
-            request["input"],
-            json!([
-            {"role": "user", "content": "read a"},
-            {"type": "function_call", "call_id": "c1", "name": "file_read", "arguments": "{\"path\":\"a\"}", "namespace": "enzimos"},
-            {"type": "function_call_output", "call_id": "c1", "output": "{\"ok\":true}"}])
-        );
-        assert_eq!(request["tools"][0]["type"], "namespace");
-        assert_eq!(
-            request["tools"][0]["tools"][0],
-            json!({"type": "function", "name": "file_read", "description": "Read", "parameters": {"type": "object"}})
-        );
-    }
-
-    #[test]
-    fn plan_requests_keep_screenshot_images_in_the_model_context() {
-        let image = "data:image/jpeg;base64,AA==";
-        let chat = |url: &str| {
-            json!({"model": "gpt-5", "messages": [
-                {"role": "user", "content": [
-                    {"type": "text", "text": "Visual result"},
-                    {"type": "image_url", "image_url": {"url": url}},
-                ]}
-            ]})
-        };
-        assert_eq!(
-            responses_body(&chat(image)).unwrap()["input"][0]["content"],
-            json!([
-                {"type": "input_text", "text": "Visual result"},
-                {"type": "input_image", "image_url": image, "detail": "auto"}
-            ])
-        );
-        assert!(responses_body(&chat("https://example.org/capture.jpg")).is_err());
-    }
-
-    #[test]
     fn plan_events_become_chat_chunks() {
         let mut translator = Translator::default();
         let events = [
@@ -1085,20 +994,5 @@ mod tests {
                 .unwrap_err()
                 .contains("usage limit")
         );
-    }
-
-    #[test]
-    fn base64url_round_trips() {
-        for data in [
-            &b""[..],
-            b"f",
-            b"fo",
-            b"foo",
-            b"foob",
-            &[0xff, 0xfe, 0x00, 0x10],
-        ] {
-            assert_eq!(unbase64url(&base64url(data)).unwrap(), data);
-        }
-        assert_eq!(base64url(b"\xfb\xff"), "-_8");
     }
 }

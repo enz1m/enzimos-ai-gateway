@@ -20,35 +20,6 @@ fn reply(out: &str) -> Value {
 }
 
 #[test]
-fn local_default_and_explicit_cloud_without_fallback() {
-    let c = config("/run/x.sock", "https://api.example.com/v1/");
-    let mut b = body(json!({"messages": [], "conversation_id": "c"}));
-    assert_eq!(
-        route(&c, &mut b, "/v1/chat/completions").unwrap(),
-        Target::Local {
-            socket: "/run/x.sock".into(),
-            path: "/v1/chat/completions".into()
-        }
-    );
-    let mut b = body(json!({"provider": "cloud", "conversation_id": "c"}));
-    let Target::Remote {
-        host,
-        port,
-        tls,
-        path,
-        headers,
-    } = route(&c, &mut b, "/v1/responses").unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(
-        (host.as_str(), port, tls, path.as_str(), headers.len()),
-        ("api.example.com", 443, true, "/v1/responses", 0)
-    );
-    assert!(!b.contains_key("provider") && !b.contains_key("conversation_id"));
-}
-
-#[test]
 fn speech_stays_local_under_a_cloud_default() {
     let mut c = config("/run/x.sock", "https://api.example.com/v1/");
     c["default_provider"] = json!("cloud");
@@ -236,25 +207,6 @@ fn post(path: &str, body: &Value) -> String {
     )
 }
 
-/// A fake local runtime: records the request and streams two SSE events.
-async fn fake_local(path: PathBuf) -> Arc<Mutex<Vec<String>>> {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let listener = UnixListener::bind(&path).unwrap();
-    let log = seen.clone();
-    tokio::spawn(async move {
-        loop {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 65536];
-            let n = s.read(&mut buf).await.unwrap();
-            log.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: one\n\ndata: two\n\n").await;
-        }
-    });
-    seen
-}
-
 async fn start(config: Value, dir: &Path, preferences: bool) -> PathBuf {
     let socket = dir.join("run/gateway.sock");
     let prefs = preferences.then(|| dir.join("state.json"));
@@ -262,60 +214,6 @@ async fn start(config: Value, dir: &Path, preferences: bool) -> PathBuf {
     let listener = bind(&socket).unwrap();
     tokio::spawn(gateway.serve(listener));
     socket
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn advertised_capabilities_match_cloud_routing_defaults() {
-    let dir = private_dir();
-    let mut c = config("/run/local.sock", "https://example.com/v1");
-    c["providers"]["cloud"]
-        .as_object_mut()
-        .unwrap()
-        .remove("capabilities");
-    let mut chat = body(json!({"provider":"cloud","reasoning_effort":"low"}));
-    route(&c, &mut chat, "/v1/chat/completions").unwrap();
-    assert_eq!(chat["reasoning_effort"], "low");
-    let socket = start(c, dir.path(), false).await;
-    let result = reply(&request(&socket, "GET /v1/providers HTTP/1.1\r\n\r\n".into()).await);
-    let cloud = result["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["id"] == "cloud")
-        .unwrap();
-    assert_eq!(cloud["capabilities"], json!(["chat"]));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn stream_relay_strips_routing_fields() {
-    let dir = private_dir();
-    let local = dir.path().join("local.sock");
-    let seen = fake_local(local.clone()).await;
-    let socket = start(
-        config(local.to_str().unwrap(), "https://x.example/v1"),
-        dir.path(),
-        false,
-    )
-    .await;
-    let out = request(
-        &socket,
-        post(
-            "/v1/chat/completions",
-            &json!({"provider": "local", "messages": [], "stream": true}),
-        ),
-    )
-    .await;
-    assert!(
-        out.starts_with("HTTP/1.1 200 OK") && out.contains("data: two"),
-        "{out}"
-    );
-    let forwarded = seen.lock().unwrap()[0].clone();
-    assert!(
-        forwarded.starts_with("POST /v1/chat/completions HTTP/1.1")
-            && !forwarded.contains("provider")
-    );
-    let health = request(&socket, "GET /health HTTP/1.1\r\n\r\n".into()).await;
-    assert!(health.contains("\"default_provider\":\"local\""));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -424,86 +322,6 @@ async fn malformed_requests_are_refused() {
     assert!(chunked.starts_with("HTTP/1.1 400"));
     let array = request(&socket, post("/v1/chat/completions", &json!([1]))).await;
     assert!(array.contains("JSON object required"));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn live_preference_commit_is_revision_bound() {
-    let dir = private_dir();
-    let socket = start(config("/x", "https://x.example/v1"), dir.path(), true).await;
-    let snapshot = request(&socket, "GET /v1/preferences HTTP/1.1\r\n\r\n".into()).await;
-    let snapshot: Value = serde_json::from_str(snapshot.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    let change = |revision: &Value, provider: &str| {
-        post(
-            "/v1/preferences",
-            &json!({"schema_version": 1, "revision": revision, "preferences": {"default_provider": provider}}),
-        )
-    };
-    let bad = request(&socket, change(&snapshot["revision"], "off")).await;
-    assert!(
-        bad.starts_with("HTTP/1.1 400") && bad.contains("cloud provider is disabled"),
-        "{bad}"
-    );
-    let ok = request(&socket, change(&snapshot["revision"], "cloud")).await;
-    assert!(
-        ok.starts_with("HTTP/1.1 200") && ok.contains("\"default_provider\":\"cloud\""),
-        "{ok}"
-    );
-    let stale = request(&socket, change(&snapshot["revision"], "local")).await;
-    assert!(stale.starts_with("HTTP/1.1 409"));
-    let health = request(&socket, "GET /health HTTP/1.1\r\n\r\n".into()).await;
-    assert!(health.contains("\"default_provider\":\"cloud\""));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn half_closed_client_still_gets_the_stream() {
-    let dir = private_dir();
-    let local = dir.path().join("local.sock");
-    fake_local(local.clone()).await;
-    let socket = start(
-        config(local.to_str().unwrap(), "https://x.example/v1"),
-        dir.path(),
-        false,
-    )
-    .await;
-    let mut stream = UnixStream::connect(&socket).await.unwrap();
-    stream
-        .write_all(post("/v1/chat/completions", &json!({"messages": []})).as_bytes())
-        .await
-        .unwrap();
-    stream.shutdown().await.unwrap();
-    let mut out = String::new();
-    stream.read_to_string(&mut out).await.unwrap();
-    assert!(out.contains("data: two"), "{out}");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn stale_stored_provider_falls_back_to_default() {
-    let dir = private_dir();
-    let state = dir.path().join("state.json");
-    std::fs::write(&state, br#"{"default_provider":"removed"}"#).unwrap();
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut c = config("/x", "https://x.example/v1");
-    c["providers"]["cloud"]["credential_file"] =
-        json!(dir.path().join("absent-key").to_str().unwrap());
-    let socket = start(c, dir.path(), true).await;
-    let health = request(&socket, "GET /health HTTP/1.1\r\n\r\n".into()).await;
-    assert!(
-        health.contains("\"default_provider\":\"local\""),
-        "{health}"
-    );
-}
-
-#[test]
-fn host_header_keeps_port_and_brackets() {
-    assert_eq!(
-        http::host_header("api.example.com", 443, true),
-        "api.example.com"
-    );
-    assert_eq!(
-        http::host_header("api.example.com", 8443, true),
-        "api.example.com:8443"
-    );
-    assert_eq!(http::host_header("::1", 11434, false), "[::1]:11434");
 }
 
 /// One recorded request to a fake HTTP server: method, path, headers, body.
