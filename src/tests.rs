@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use crate::chatgpt::tests_support::{Verifier, base64url, jwks, jwt};
 use crate::preferences::tests::private_dir;
 use std::os::unix::fs::PermissionsExt;
 use tokio::net::TcpListener;
@@ -375,15 +376,35 @@ fn json_reply(value: &Value) -> String {
     )
 }
 
-fn unsigned_jwt(claims: &Value) -> String {
-    let part = |v: &Value| chatgpt_tests::encode(v.to_string().as_bytes());
-    format!("{}.{}.sig", part(&json!({"alg": "RS256"})), part(claims))
-}
+#[tokio::test(flavor = "current_thread")]
+async fn id_tokens_need_a_published_key_and_follow_its_rotation() {
+    let published = Arc::new(Mutex::new("one"));
+    let current = published.clone();
+    let (auth, seen) = fake_http(move |_, _, _| json_reply(&jwks(*current.lock().unwrap()))).await;
+    let mut verifier = Verifier::new(&auth);
+    let claims = json!({"sub": "ann"});
+    let token = jwt("one", &claims);
+    assert_eq!(verifier.claims(&token).await.unwrap(), claims);
 
-mod chatgpt_tests {
-    pub(super) fn encode(data: &[u8]) -> String {
-        crate::chatgpt::tests_support::base64url(data)
+    let (signed, signature) = token.rsplit_once('.').unwrap();
+    let (header, _) = signed.split_once('.').unwrap();
+    let other = base64url(json!({"sub": "eve"}).to_string().as_bytes());
+    let none = base64url(br#"{"alg":"none","kid":"one"}"#);
+    for forged in [
+        format!("{header}.{other}.{signature}"),
+        format!("{none}.{other}."),
+        jwt("two", &claims),
+    ] {
+        assert!(verifier.claims(&forged).await.is_err(), "{forged}");
     }
+    assert_eq!(seen.lock().unwrap().len(), 1, "the keys are kept");
+
+    *published.lock().unwrap() = "two";
+    verifier.age(Duration::from_secs(60));
+    let rotated = jwt("two", &claims);
+    assert_eq!(verifier.claims(&rotated).await.unwrap(), claims);
+    assert!(verifier.claims(&token).await.is_err());
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -398,12 +419,13 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         let (url, seen) = fake_http(move |method, path, body| {
             let base = own.lock().unwrap().clone();
             match (method, path) {
+                ("GET", "/.well-known/jwks.json") => json_reply(&jwks("one")),
                 ("GET", "/.well-known/openid-configuration") => json_reply(&json!({"revocation_endpoint": format!("{base}/oauth/revoke")})),
                 ("POST", "/oauth/revoke") => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
                 ("POST", "/api/accounts/oauth/token") => {
                     let form = upstream::query(body);
                     let fresh = form["grant_type"] == "refresh_token";
-                    let id = unsigned_jwt(&json!({"iss": base, "aud": "oaiapp_1", "exp": 4_000_000_000u64, "nonce": *issued.lock().unwrap(), "email": "ann@example.org"}));
+                    let id = jwt("one", &json!({"iss": base, "aud": "oaiapp_1", "exp": 4_000_000_000u64, "nonce": *issued.lock().unwrap(), "email": "ann@example.org"}));
                     json_reply(&json!({"access_token": if fresh { "at2" } else { "at1" }, "refresh_token": if fresh { "rt2" } else { "rt1" },
                         "id_token": id, "expires_in": 3600, "token_type": "Bearer",
                         "scope": "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"}))
@@ -527,7 +549,7 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         .3
         .clone();
     let form = upstream::query(&exchange);
-    let challenge = chatgpt_tests::encode(
+    let challenge = base64url(
         ring::digest::digest(&ring::digest::SHA256, form["code_verifier"].as_bytes()).as_ref(),
     );
     assert_eq!(

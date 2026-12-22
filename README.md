@@ -38,10 +38,10 @@ secret is shipped, and no other program's auth cache is read.
 
 Sign-in needs `--preferences`. The user’s Secret Service keyring stores the
 account tokens. The gateway serializes refreshes and retains the rotated refresh token.
-The adapter checks issuer, audience, expiry and nonce on the ID token returned
-directly by its TLS token exchange; it does not separately validate that token's
-signature. The token only labels the account. A grant without
-`chatgpt.tokens.use.direct` is refused.
+The adapter checks the ID token's RS256 signature against OpenAI's published keys,
+then its issuer, audience, expiry and nonce. Keys are kept for an hour and read
+again when a token names an unknown one. The token only labels the account. A grant
+without `chatgpt.tokens.use.direct` is refused.
 
 Plan inference is Responses-only. Clients keep speaking Chat Completions:
 requests become streamed, unstored Responses requests (system messages become

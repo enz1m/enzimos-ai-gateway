@@ -4,9 +4,8 @@
 //! Sign-in is the documented public-client flow: dynamic registration on the
 //! first sign-in (`dynamic_agent_client`), PKCE, and a loopback callback on
 //! 127.0.0.1. Tokens live in the user's keyring and never leave this process.
-//! The ID token comes straight from the token
-//! endpoint over TLS, so its claims are checked without a signature check
-//! (OpenID Connect Core 3.1.3.7); it only names the account.
+//! The ID token only names the account. It is accepted when it is signed with
+//! one of OpenAI's published keys and its claims match the sign-in.
 //!
 //! Plan inference is only offered through the Responses API (streamed, not
 //! stored). Clients speak Chat Completions to the gateway; requests and the
@@ -22,7 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -37,6 +36,13 @@ const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt
 const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 const CALLBACK: &str = "/auth/callback";
 const PORT: u16 = 1455;
+/// OpenAI's published signing keys, below the issuer (`jwks_uri` in its
+/// discovery document).
+const KEYS: &str = "/.well-known/jwks.json";
+/// How long fetched keys are trusted, so a withdrawn key stops working.
+const KEYS_FRESH: Duration = Duration::from_secs(3600);
+/// How soon a token with an unknown key may cause another fetch.
+const KEYS_RETRY: Duration = Duration::from_secs(60);
 /// The namespace this gateway's clients' function tools are offered in.
 const NAMESPACE: &str = "enzimos";
 
@@ -115,9 +121,69 @@ fn unbase64url(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The claims of a JWT, unverified.
-fn claims(token: &str) -> Option<Value> {
-    serde_json::from_slice(&unbase64url(token.split('.').nth(1)?)?).ok()
+/// The issuer's signing keys, kept between sign-ins.
+#[derive(Default)]
+struct Keys {
+    /// The issuer they came from, when, and its key set.
+    fetched: Option<(String, Instant, Value)>,
+}
+
+impl Keys {
+    /// The claims of an ID token signed with one of the issuer's keys. A key
+    /// that isn't known yet is looked up again, since keys rotate.
+    async fn claims(&mut self, provider: &Provider, token: &str) -> Result<Value, String> {
+        const REFUSED: &str = "the sign-in identity is not signed by OpenAI";
+        let (signed, signature) = token.rsplit_once('.').ok_or(REFUSED)?;
+        let (header, payload) = signed.split_once('.').ok_or(REFUSED)?;
+        let part = |text: &str| serde_json::from_slice::<Value>(&unbase64url(text)?).ok();
+        let header = part(header).ok_or(REFUSED)?;
+        let kid = header["kid"].as_str().ok_or(REFUSED)?;
+        // The only algorithm OpenAI signs with; never the token's own choice.
+        if header["alg"] != "RS256" {
+            return Err(REFUSED.into());
+        }
+        let signature = unbase64url(signature).ok_or(REFUSED)?;
+        let age = self
+            .fetched
+            .as_ref()
+            .filter(|(issuer, ..)| *issuer == provider.issuer)
+            .map(|(_, at, _)| at.elapsed());
+        let known = self.key(kid).is_some();
+        if age.is_none_or(|age| age >= KEYS_FRESH || (!known && age >= KEYS_RETRY)) {
+            self.fetched = None;
+            let request = provider.auth.request("GET", KEYS, &[], None);
+            let set = match provider.auth.fetch(&request).await {
+                Ok((200, body)) => serde_json::from_slice(&body).ok(),
+                _ => None,
+            };
+            let set = set.ok_or("OpenAI's signing keys could not be read; try again")?;
+            self.fetched = Some((provider.issuer.clone(), Instant::now(), set));
+        }
+        let (n, e) = self.key(kid).ok_or(REFUSED)?;
+        ring::signature::RsaPublicKeyComponents { n: &n, e: &e }
+            .verify(
+                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                signed.as_bytes(),
+                &signature,
+            )
+            .map_err(|_| REFUSED)?;
+        part(payload).ok_or_else(|| REFUSED.into())
+    }
+
+    /// The modulus and exponent of an RSA signing key.
+    fn key(&self, kid: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (.., set) = self.fetched.as_ref()?;
+        let key = set["keys"].as_array()?.iter().find(|key| {
+            key["kid"] == kid
+                && key["kty"] == "RSA"
+                && key.get("use").is_none_or(|u| u == "sig")
+                && key.get("alg").is_none_or(|a| a == "RS256")
+        })?;
+        Some((
+            unbase64url(key["n"].as_str()?)?,
+            unbase64url(key["e"].as_str()?)?,
+        ))
+    }
 }
 
 /// A `chatgpt-login` provider's endpoints; `auth_url`/`api_url` exist for
@@ -155,6 +221,7 @@ pub(crate) struct Accounts {
     /// Serializes refreshes: refresh tokens rotate.
     lock: tokio::sync::Mutex<()>,
     sign_in: tokio::sync::Mutex<SignIn>,
+    keys: tokio::sync::Mutex<Keys>,
     // Model requests run without the keyring lock. Reject replies that cross
     // a sign-out or a new login while the upstream request is outstanding.
     generation: AtomicU64,
@@ -166,6 +233,7 @@ impl Accounts {
             file: directory.join("chatgpt-account.json"),
             lock: tokio::sync::Mutex::new(()),
             sign_in: tokio::sync::Mutex::default(),
+            keys: tokio::sync::Mutex::default(),
             generation: AtomicU64::new(0),
         }
     }
@@ -358,8 +426,13 @@ impl Accounts {
             ],
         )
         .await?;
-        let id = claims(tokens["id_token"].as_str().unwrap_or_default())
-            .ok_or("the sign-in returned no identity")?;
+        let id = {
+            let token = tokens["id_token"]
+                .as_str()
+                .ok_or("the sign-in returned no identity")?;
+            let mut keys = self.keys.lock().await;
+            keys.claims(&flow.provider, token).await?
+        };
         let audience = match &id["aud"] {
             Value::Array(list) => list.contains(&json!(client_id)),
             other => other == &json!(client_id),
@@ -939,8 +1012,63 @@ impl Translator {
 
 #[cfg(test)]
 pub(crate) mod tests_support {
+    use super::{Keys, Provider};
+    use ring::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
+    use serde_json::{Value, json};
+
     pub(crate) fn base64url(data: &[u8]) -> String {
         super::base64url(data)
+    }
+
+    fn fixture_key() -> RsaKeyPair {
+        RsaKeyPair::from_pkcs8(include_bytes!("fixtures/id-token-key.der")).unwrap()
+    }
+
+    /// An ID token signed with the fixture key.
+    pub(crate) fn jwt(kid: &str, claims: &Value) -> String {
+        let key = fixture_key();
+        let part = |v: &Value| base64url(v.to_string().as_bytes());
+        let signed = format!(
+            "{}.{}",
+            part(&json!({"alg": "RS256", "kid": kid})),
+            part(claims)
+        );
+        let mut signature = vec![0; key.public().modulus_len()];
+        let random = ring::rand::SystemRandom::new();
+        key.sign(
+            &RSA_PKCS1_SHA256,
+            &random,
+            signed.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+        format!("{signed}.{}", base64url(&signature))
+    }
+
+    /// The key set that publishes the fixture key as `kid`.
+    pub(crate) fn jwks(kid: &str) -> Value {
+        let public = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(fixture_key().public_key());
+        json!({"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
+            "n": base64url(&public.n), "e": base64url(&public.e)}]})
+    }
+
+    pub(crate) struct Verifier(Provider, Keys);
+
+    impl Verifier {
+        pub(crate) fn new(auth: &str) -> Self {
+            let provider = Provider::new(&json!({"auth_url": auth})).unwrap();
+            Self(provider, Keys::default())
+        }
+
+        pub(crate) async fn claims(&mut self, token: &str) -> Result<Value, String> {
+            self.1.claims(&self.0, token).await
+        }
+
+        /// Lets the kept keys look this old.
+        pub(crate) fn age(&mut self, age: std::time::Duration) {
+            let (_, at, _) = self.1.fetched.as_mut().unwrap();
+            *at -= age;
+        }
     }
 }
 
