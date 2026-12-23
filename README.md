@@ -56,6 +56,8 @@ one): the local runtime's list, an OpenAI-compatible endpoint's `/models`, or th
 plan models with `visibility: list`. For plan models, the gateway returns
 `supported_reasoning_levels` as effort strings and includes
 `default_reasoning_level` when the advertised default is in that list.
+`name` holds a model's readable name when the provider gives one, and
+`GET /v1/providers` has a `name` for each provider.
 On chat requests, `reasoning_effort` passes through to compatible APIs and
 maps to `reasoning.effort` for ChatGPT. Omitting it leaves the provider in
 control.

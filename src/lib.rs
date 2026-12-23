@@ -332,6 +332,27 @@ pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Resul
     })
 }
 
+/// The name people know a provider by; its ID when the address isn't known.
+fn provider_name(id: &str, provider: &Value) -> String {
+    let host = provider["base_url"]
+        .as_str()
+        .and_then(|url| parse_url(url).ok())
+        .map(|url| url.host);
+    match (provider["kind"].as_str(), host.as_deref()) {
+        (Some("chatgpt-login"), _) => "ChatGPT",
+        (_, Some("api.anthropic.com")) => "Anthropic",
+        (_, Some("api.deepseek.com")) => "DeepSeek",
+        (_, Some("api.groq.com")) => "Groq",
+        (_, Some("api.mistral.ai")) => "Mistral",
+        (_, Some("api.openai.com")) => "OpenAI",
+        (_, Some("api.x.ai")) => "xAI",
+        (_, Some("generativelanguage.googleapis.com")) => "Google",
+        (_, Some("openrouter.ai")) => "OpenRouter",
+        _ => id,
+    }
+    .to_owned()
+}
+
 #[derive(Debug)]
 enum Failure {
     Bad(String),
@@ -580,7 +601,7 @@ impl Gateway {
                         let capabilities = p.get("capabilities").cloned().unwrap_or_else(|| {
                             if p["kind"] == "openai-compatible" {json!(["chat"])} else {json!([])}
                         });
-                        json!({"id": id, "kind": p["kind"], "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": capabilities})
+                        json!({"id": id, "name": provider_name(id, p), "kind": p["kind"], "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": capabilities})
                     }).collect::<Vec<_>>()).unwrap_or_default();
                     Ok(Some((200, json!({"providers": providers}))))
                 }
@@ -713,11 +734,25 @@ impl Gateway {
                 if let Some(key) = provider_credential(provider, &name).map_err(Failure::Bad)? {
                     headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
                 }
-                read(
+                let mut list = read(
                     endpoint
                         .fetch(&endpoint.request("GET", "/models", &headers, None))
                         .await?,
-                )
+                )?;
+                // Some services answer with a plain list, which stays as it is.
+                let models = list.get_mut("data").and_then(Value::as_array_mut);
+                for model in models
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_object_mut)
+                {
+                    if !model.contains_key("name")
+                        && let Some(name) = model.get("display_name").filter(|n| n.is_string())
+                    {
+                        model.insert("name".into(), name.clone());
+                    }
+                }
+                Ok(list)
             }
             _ => Err(Failure::Bad("unsupported provider adapter".into())),
         }

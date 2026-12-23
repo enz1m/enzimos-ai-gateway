@@ -754,3 +754,37 @@ async fn a_crashed_request_frees_its_place() {
     gateway.config.clear_poison();
     assert!(health().await.starts_with("HTTP/1.1 200"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn providers_and_models_have_readable_names() {
+    let dir = private_dir();
+    let (base, _) = fake_http(|_, path, _| {
+        if path.starts_with("/list/") {
+            return json_reply(&json!([{"id": "bare"}, "text"]));
+        }
+        json_reply(
+            &json!({"data": [{"id": "fixture-1", "display_name": "Fixture 1"}, {"id": "plain"}]}),
+        )
+    })
+    .await;
+    let mut c = config("/x", &format!("{base}/v1"));
+    c["providers"]["mine"] = json!({"kind": "openai-compatible", "enabled": true, "base_url": "https://api.anthropic.com/v1"});
+    c["providers"]["list"] =
+        json!({"kind": "openai-compatible", "enabled": true, "base_url": format!("{base}/list")});
+    let socket = start(c, dir.path(), false).await;
+    let get = |path: &str| request(&socket, format!("GET {path} HTTP/1.1\r\n\r\n"));
+    let models = reply(&get("/v1/models?provider=cloud").await);
+    assert_eq!(models["data"][0]["name"], "Fixture 1");
+    assert_eq!(models["data"][1], json!({"id": "plain"}));
+    let list = reply(&get("/v1/models?provider=list").await);
+    assert_eq!(list, json!([{"id": "bare"}, "text"]));
+    let providers = reply(&get("/v1/providers").await);
+    let name = |id: &str| {
+        let all = providers["providers"].as_array().unwrap();
+        all.iter().find(|p| p["id"] == id).unwrap()["name"].clone()
+    };
+    assert_eq!(
+        (name("mine"), name("login"), name("cloud")),
+        (json!("Anthropic"), json!("ChatGPT"), json!("cloud"))
+    );
+}
