@@ -734,3 +734,23 @@ fn legacy_credential_unlink_checks_identity() {
     assert!(unlink_credential(&path, &read).is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_crashed_request_frees_its_place() {
+    let dir = private_dir();
+    let gateway = Gateway::new(config("/x", "https://x.example/v1"), None).unwrap();
+    let socket = dir.path().join("run/gateway.sock");
+    tokio::spawn(gateway.clone().serve(bind(&socket).unwrap()));
+    let health = || request(&socket, "GET /health HTTP/1.1\r\n\r\n".into());
+    let shared = gateway.clone();
+    let poisoned = std::thread::spawn(move || {
+        let _config = shared.config.lock().unwrap();
+        panic!("on purpose");
+    });
+    assert!(poisoned.join().is_err());
+    for _ in 0..20 {
+        assert_eq!(health().await, "");
+    }
+    gateway.config.clear_poison();
+    assert!(health().await.starts_with("HTTP/1.1 200"));
+}

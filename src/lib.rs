@@ -351,6 +351,27 @@ pub struct Gateway {
     accounts: Option<Arc<chatgpt::Accounts>>,
 }
 
+/// Counts a client until it is dropped, also when its request crashes.
+struct Connected<'a> {
+    clients: &'a AtomicUsize,
+    number: usize,
+}
+
+impl<'a> Connected<'a> {
+    fn new(clients: &'a AtomicUsize) -> Self {
+        Self {
+            clients,
+            number: clients.fetch_add(1, Ordering::SeqCst) + 1,
+        }
+    }
+}
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        self.clients.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
@@ -490,12 +511,12 @@ impl Gateway {
     }
 
     async fn client(&self, stream: UnixStream) {
-        let clients = self.clients.fetch_add(1, Ordering::SeqCst) + 1;
+        let connected = Connected::new(&self.clients);
         let uid = stream.peer_cred().map(|c| c.uid()).ok();
         let (mut reader, mut writer) = stream.into_split();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = async {
-            if clients > 16 {
+            if connected.number > 16 {
                 return Ok(Some((429, json!({"error": "AI gateway busy"}))));
             }
             if uid != Some(self.uid) {
@@ -517,7 +538,6 @@ impl Gateway {
             let _ = http::reply(&mut writer, status, &body).await;
         }
         let _ = writer.shutdown().await;
-        self.clients.fetch_sub(1, Ordering::SeqCst);
     }
 
     async fn handle(
