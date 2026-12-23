@@ -71,6 +71,16 @@ The socket directory must be private and owned. The packaged user unit starts wi
 keyring. The gateway imports private legacy key and account files after the
 keyring is unlocked and removes the old files after verifying the stored secret.
 
+### Keys without a keyring
+
+On a system without a user session, `"credential_directory": "/path"` in the
+configuration keeps the keys of providers with `"credential_keyring": true` in
+that folder instead, which must be owned and mode 0700. The keyring is then never
+asked. On the socket given with `--control PATH`, `POST /v1/credentials` `{"provider": NAME, "key": KEY}` stores a key and
+`"key": null` deletes it. `GET /v1/providers` tells whether there is one as
+`has_key`. No call returns a key, and none adds a provider.
+The control socket answers every other call too; the main one refuses this one.
+
 ## Typed preference control
 
 `GET /v1/preferences` returns schema1, a content-derived `revision`, `persistent`

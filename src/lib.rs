@@ -4,6 +4,7 @@
 mod chatgpt;
 pub mod http;
 mod keyring;
+mod keys;
 pub mod preferences;
 mod upstream;
 
@@ -111,7 +112,11 @@ fn unlink_credential(path: &Path, file: &LegacyFile) -> Result<(), String> {
     parent.sync_all().map_err(|_| error())
 }
 
-fn provider_credential(provider: &Value, name: &str) -> Result<Option<String>, String> {
+fn provider_credential(
+    config: &Value,
+    provider: &Value,
+    name: &str,
+) -> Result<Option<String>, String> {
     let file = match provider.get("credential_file") {
         None | Some(Value::Null) => None,
         Some(Value::String(file)) => Some(file.as_str()).filter(|f| !f.is_empty()),
@@ -126,7 +131,12 @@ fn provider_credential(provider: &Value, name: &str) -> Result<Option<String>, S
                 .ok_or_else(|| "invalid credential".into()),
             None => keyring::cached(name).map(Some),
         },
-        (None, true) => keyring::cached(name).map(Some),
+        (None, true) => match keys::directory(config)? {
+            Some(directory) => keys::read(directory, name)?
+                .map(Some)
+                .ok_or_else(|| "API key missing".into()),
+            None => keyring::cached(name).map(Some),
+        },
         (None, false) => Ok(None),
     }
 }
@@ -315,7 +325,7 @@ pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Resul
         return Err("provider endpoint unsupported".into());
     }
     let mut headers = Vec::new();
-    if let Some(key) = provider_credential(provider, name.as_str().unwrap_or_default())? {
+    if let Some(key) = provider_credential(config, provider, name.as_str().unwrap_or_default())? {
         headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
     }
     let tls = url.scheme == "https";
@@ -469,6 +479,7 @@ async fn step<T, E>(
 impl Gateway {
     #[allow(unsafe_code, reason = "Linux syscall ABI (getuid).")]
     pub fn new(config: Value, preferences: Option<&Path>) -> Result<Arc<Self>, String> {
+        keys::directory(&config)?;
         let base = config.clone();
         let accounts = preferences
             .and_then(Path::parent)
@@ -520,6 +531,16 @@ impl Gateway {
                 account.status().await;
             }
         });
+        self.accept(listener, false).await;
+    }
+
+    /// The same calls and also storing API keys, for a second socket that only
+    /// the settings get, not whoever chats.
+    pub async fn serve_control(self: Arc<Self>, listener: UnixListener) {
+        self.accept(listener, true).await;
+    }
+
+    async fn accept(self: Arc<Self>, listener: UnixListener, control: bool) {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 // Back off on descriptor exhaustion instead of spinning.
@@ -527,11 +548,11 @@ impl Gateway {
                 continue;
             };
             let gateway = self.clone();
-            tokio::spawn(async move { gateway.client(stream).await });
+            tokio::spawn(async move { gateway.client(stream, control).await });
         }
     }
 
-    async fn client(&self, stream: UnixStream) {
+    async fn client(&self, stream: UnixStream, control: bool) {
         let connected = Connected::new(&self.clients);
         let uid = stream.peer_cred().map(|c| c.uid()).ok();
         let (mut reader, mut writer) = stream.into_split();
@@ -543,7 +564,8 @@ impl Gateway {
             if uid != Some(self.uid) {
                 return Ok(Some((403, json!({"error": "peer UID refused"}))));
             }
-            self.handle(&mut reader, &mut writer, &started).await
+            self.handle(&mut reader, &mut writer, &started, control)
+                .await
         }
         .await;
         let response = match result {
@@ -566,6 +588,7 @@ impl Gateway {
         reader: &mut tokio::net::unix::OwnedReadHalf,
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         started: &Arc<std::sync::atomic::AtomicBool>,
+        control: bool,
     ) -> Result<Option<(u16, Value)>, Failure> {
         let request = http::read_head(reader).await.map_err(|e| {
             if e == "connection closed" {
@@ -601,7 +624,13 @@ impl Gateway {
                         let capabilities = p.get("capabilities").cloned().unwrap_or_else(|| {
                             if p["kind"] == "openai-compatible" {json!(["chat"])} else {json!([])}
                         });
-                        json!({"id": id, "name": provider_name(id, p), "kind": p["kind"], "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": capabilities})
+                        let mut row = json!({"id": id, "name": provider_name(id, p), "kind": p["kind"], "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": capabilities});
+                        if let Ok(Some(directory)) = keys::directory(&config)
+                            && p["credential_keyring"] == true
+                        {
+                            row["has_key"] = json!(matches!(keys::read(directory, id), Ok(Some(_))));
+                        }
+                        row
                     }).collect::<Vec<_>>()).unwrap_or_default();
                     Ok(Some((200, json!({"providers": providers}))))
                 }
@@ -614,6 +643,7 @@ impl Gateway {
         let limit = match path {
             "/v1/preferences" => 4096,
             "/v1/models/warmup" => 8192,
+            "/v1/credentials" => 20480,
             _ => 3 * 1024 * 1024,
         };
         let body = http::read_body(reader, &request, limit)
@@ -642,6 +672,12 @@ impl Gateway {
                 _ => return Err(Failure::Bad("unsupported request".into())),
             };
             return result.map(|value| Some((200, value))).map_err(Failure::Bad);
+        }
+        if path == "/v1/credentials" {
+            if !control {
+                return Err(Failure::Bad("unsupported request".into()));
+            }
+            return self.store_key(&body).map(|v| Some((200, v)));
         }
         if path == "/v1/preferences" {
             if self.provider_slots.available_permits() < MAX_ACTIVE_REQUESTS {
@@ -684,6 +720,30 @@ impl Gateway {
             () = client_gone(reader) => Err(Failure::Closed),
         };
         result.map(|()| None)
+    }
+
+    /// `{"provider": NAME, "key": KEY}`, or `null` as the key to delete it.
+    /// Only for providers the configuration already has.
+    fn store_key(&self, body: &Map<String, Value>) -> Result<Value, Failure> {
+        let bad = |message: &str| Failure::Bad(message.into());
+        let directory = keys::directory(&self.base)
+            .map_err(Failure::Bad)?
+            .ok_or_else(|| bad("API keys are kept in the keyring"))?;
+        let (Some(Value::String(name)), Some(key), 2) =
+            (body.get("provider"), body.get("key"), body.len())
+        else {
+            return Err(bad("provider and key required"));
+        };
+        if self.base["providers"][name.as_str()]["credential_keyring"] != true {
+            return Err(bad("unknown provider"));
+        }
+        let key = match key {
+            Value::Null => None,
+            Value::String(key) => Some(key.as_str()),
+            _ => return Err(bad("invalid credential")),
+        };
+        keys::write(directory, name, key).map_err(Failure::Bad)?;
+        Ok(json!({"provider": name, "has_key": key.is_some()}))
     }
 
     fn accounts(&self) -> Result<&Arc<chatgpt::Accounts>, Failure> {
@@ -731,7 +791,9 @@ impl Gateway {
                     upstream::Endpoint::parse(provider["base_url"].as_str().unwrap_or_default())
                         .map_err(Failure::Bad)?;
                 let mut headers = Vec::new();
-                if let Some(key) = provider_credential(provider, &name).map_err(Failure::Bad)? {
+                if let Some(key) =
+                    provider_credential(config, provider, &name).map_err(Failure::Bad)?
+                {
                     headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
                 }
                 let mut list = read(

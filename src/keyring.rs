@@ -74,6 +74,9 @@ pub(crate) async fn hold_refresh() -> tokio::sync::MutexGuard<'static, ()> {
 }
 
 pub(crate) async fn ensure(config: &Value) {
+    if !matches!(crate::keys::directory(config), Ok(None)) {
+        return;
+    }
     let _guard = REFRESH.lock().await;
     let Some(providers) = config["providers"].as_object() else {
         return;

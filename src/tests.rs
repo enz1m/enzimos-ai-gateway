@@ -788,3 +788,59 @@ async fn providers_and_models_have_readable_names() {
         (json!("Anthropic"), json!("ChatGPT"), json!("cloud"))
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn stored_keys_reach_only_their_provider() {
+    let dir = private_dir();
+    let (base, seen) = fake_http(|_, _, _| json_reply(&json!({"data": []}))).await;
+    let mut c = config("/x", &format!("{base}/v1"));
+    let folder = dir.path().join("keys");
+    std::fs::create_dir(&folder).unwrap();
+    c["credential_directory"] = json!(folder);
+    c["providers"]["cloud"]["credential_keyring"] = json!(true);
+    let gateway = Gateway::new(c, None).unwrap();
+    let socket = dir.path().join("run/gateway.sock");
+    let control = dir.path().join("run/control.sock");
+    tokio::spawn(gateway.clone().serve(bind(&socket).unwrap()));
+    tokio::spawn(gateway.serve_control(bind(&control).unwrap()));
+    let store = |body: Value| request(&control, post("/v1/credentials", &body));
+    let models = || {
+        request(
+            &socket,
+            "GET /v1/models?provider=cloud HTTP/1.1\r\n\r\n".into(),
+        )
+    };
+    let made_up = json!({"provider": "cloud", "key": "made-up"});
+
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(store(made_up.clone()).await.starts_with("HTTP/1.1 400"));
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for wrong in [
+        json!({"provider": "off", "key": "made-up"}),
+        json!({"provider": "../cloud", "key": "made-up"}),
+        json!({"provider": "cloud", "key": "two\nlines"}),
+        json!({"provider": "cloud"}),
+    ] {
+        assert!(store(wrong).await.starts_with("HTTP/1.1 400"));
+    }
+    assert!(models().await.contains("API key missing"));
+
+    let refused = request(&socket, post("/v1/credentials", &made_up)).await;
+    assert!(refused.contains("unsupported request"));
+    assert!(models().await.contains("API key missing"));
+    let stored = store(made_up).await;
+    assert_eq!(
+        reply(&stored),
+        json!({"provider": "cloud", "has_key": true})
+    );
+    let file = std::fs::metadata(folder.join("cloud")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    assert!(models().await.starts_with("HTTP/1.1 200"));
+    assert_eq!(seen.lock().unwrap()[0].2["authorization"], "Bearer made-up");
+    let listed = request(&socket, "GET /v1/providers HTTP/1.1\r\n\r\n".into()).await;
+    assert!(listed.contains("\"has_key\":true") && !listed.contains("made-up"));
+
+    store(json!({"provider": "cloud", "key": null})).await;
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    assert!(models().await.contains("API key missing"));
+}

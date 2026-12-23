@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-//! enzimos-ai-gateway --config FILE --socket PATH [--preferences FILE]
+//! enzimos-ai-gateway --config FILE --socket PATH [--preferences FILE] [--control PATH]
 use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let (mut config, mut socket, mut preferences) = (None, None, None);
+    let (mut config, mut socket, mut preferences, mut control) = (None, None, None, None);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().cloned();
@@ -12,6 +12,7 @@ fn main() -> ExitCode {
             "--config" => config = value,
             "--socket" => socket = value,
             "--preferences" => preferences = value,
+            "--control" => control = value.map(PathBuf::from),
             _ => return usage(),
         }
     }
@@ -49,23 +50,37 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        let control_listener = match control.as_deref().map(enzimos_ai_gateway::bind).transpose() {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("AI gateway: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
         let (Ok(mut term), Ok(mut int)) = (
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()),
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()),
         ) else {
             return ExitCode::FAILURE;
         };
+        if let Some(listener) = control_listener {
+            tokio::spawn(gateway.clone().serve_control(listener));
+        }
         tokio::select! {
             () = gateway.serve(listener) => {}
             _ = term.recv() => {}
             _ = int.recv() => {}
         }
-        let _ = std::fs::remove_file(&socket);
+        for socket in control.iter().chain([&socket]) {
+            let _ = std::fs::remove_file(socket);
+        }
         ExitCode::SUCCESS
     })
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: enzimos-ai-gateway --config FILE --socket PATH [--preferences FILE]");
+    eprintln!(
+        "usage: enzimos-ai-gateway --config FILE --socket PATH [--preferences FILE] [--control PATH]"
+    );
     ExitCode::from(2)
 }
