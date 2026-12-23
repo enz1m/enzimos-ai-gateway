@@ -67,7 +67,7 @@ enzimos-ai-gateway --config /path/providers.json \
   --socket /path/private-directory/service.sock
 ```
 
-The socket directory must be private and owned. The packaged user unit starts with the enzUI session and reads `ai-providers.json` from the user manager’s XDG configuration directory. Provider API keys and ChatGPT accounts are stored in the user's Secret Service
+The socket directory must be private and owned. The packaged user unit starts with the enzUI session and reads `ai-providers.json` from the user manager’s XDG configuration directory. Without that file it starts only when a paired server offers its AI, with this computer's own AI as the default. Provider API keys and ChatGPT accounts are stored in the user's Secret Service
 keyring. The gateway imports private legacy key and account files after the
 keyring is unlocked and removes the old files after verifying the stored secret.
 
@@ -80,6 +80,29 @@ asked. On the socket given with `--control PATH`, `POST /v1/credentials` `{"prov
 `"key": null` deletes it. `GET /v1/providers` tells whether there is one as
 `has_key`. No call returns a key, and none adds a provider.
 The control socket answers every other call too; the main one refuses this one.
+
+## Paired enzimOS Server
+
+An `enzimos-server` provider sends chat (and the local speech envelope) to a
+paired enzimOS Server's models:
+
+```json
+{"kind": "enzimos-server", "enabled": true, "label": "tower",
+ "base_url": "https://tower.local/api/v1/device/ai/v1",
+ "ca_file": "/run/user/1000/enzimos-server-link/ID/server-ca.pem",
+ "identity_file": "/run/user/1000/enzimos-server-link/ID/device.pem",
+ "capabilities": ["chat"]}
+```
+
+TLS trusts only the server's own CA, and the computer authenticates with the
+device certificate from pairing; both files are read on each connection.
+Server Link writes one such provider per paired server into the directory
+given by `--providers-dir` (the user unit uses
+`%E/enzimos/ai-providers.d`) and restarts the gateway. Only
+`enzimos-server` providers named `server-…` are read from there, names already in
+the main configuration are never replaced, and files other users could change
+are ignored. A request goes to a server only when it names that provider or
+someone chose it as the default. A failed server request is an error, never a local or cloud retry.
 
 ## Typed preference control
 

@@ -1,12 +1,13 @@
 [Unit]
 Description=enzimOS AI provider gateway
 After=enzimos-ai-setup.service
-ConditionPathExists=%E/enzimos/ai-providers.json
+ConditionPathExists=|%E/enzimos/ai-providers.json
+ConditionPathExistsGlob=|%E/enzimos/ai-providers.d/server-*.json
 PartOf=enzimos-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/enzimos-ai-gateway --config "%E/enzimos/ai-providers.json" --preferences %S/enzimos-ai-gateway/preferences.json --socket %t/enzimos-ai-gateway/service.sock
+ExecStart=/usr/bin/enzimos-ai-gateway --config "%E/enzimos/ai-providers.json" --preferences %S/enzimos-ai-gateway/preferences.json --providers-dir %E/enzimos/ai-providers.d --socket %t/enzimos-ai-gateway/service.sock
 RuntimeDirectory=enzimos-ai-gateway
 RuntimeDirectoryMode=0700
 StateDirectory=enzimos-ai-gateway

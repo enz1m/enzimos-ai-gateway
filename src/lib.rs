@@ -153,6 +153,9 @@ pub enum Target {
         tls: bool,
         path: String,
         headers: Vec<(String, String)>,
+        /// A paired enzimOS Server: its CA file and this computer's device
+        /// certificate with key, instead of the system roots and a key.
+        device: Option<(String, String)>,
     },
     /// A ChatGPT plan, through the signed-in account.
     ChatGpt {
@@ -237,6 +240,14 @@ fn local_provider(config: &Value, default: Value) -> Value {
         .map_or(default, |name| json!(name))
 }
 
+fn unknown_provider(name: Option<&str>) -> String {
+    if name.is_some_and(|name| name.starts_with("server-")) {
+        "your server's AI isn't available, choose another in Settings > AI".into()
+    } else {
+        "unknown provider".into()
+    }
+}
+
 /// Pick the configured provider; `provider` is removed from the request body.
 pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Result<Target, String> {
     if ![
@@ -262,7 +273,7 @@ pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Resul
     let provider = name
         .as_str()
         .and_then(|n| config["providers"].get(n))
-        .ok_or("unknown provider")?;
+        .ok_or_else(|| unknown_provider(name.as_str()))?;
     let kind = provider["kind"].as_str().unwrap_or_default();
     if path == "/v1/models/warmup" && (name != "local" || kind != "local") {
         return Err("model warm-up requires the local provider".into());
@@ -290,6 +301,9 @@ pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Resul
             socket: socket.into(),
             path: path.into(),
         });
+    }
+    if kind == "enzimos-server" {
+        return server_target(provider, path);
     }
     body.remove("conversation_id");
     if kind != "openai-compatible" {
@@ -339,6 +353,7 @@ pub fn route(config: &Value, body: &mut Map<String, Value>, path: &str) -> Resul
         host: url.host,
         tls,
         headers,
+        device: None,
     })
 }
 
@@ -350,6 +365,7 @@ fn provider_name(id: &str, provider: &Value) -> String {
         .map(|url| url.host);
     match (provider["kind"].as_str(), host.as_deref()) {
         (Some("chatgpt-login"), _) => "ChatGPT",
+        (Some("enzimos-server"), _) => provider["label"].as_str().unwrap_or(id),
         (_, Some("api.anthropic.com")) => "Anthropic",
         (_, Some("api.deepseek.com")) => "DeepSeek",
         (_, Some("api.groq.com")) => "Groq",
@@ -361,6 +377,146 @@ fn provider_name(id: &str, provider: &Value) -> String {
         _ => id,
     }
     .to_owned()
+}
+
+/// A paired enzimOS Server: HTTPS pinned to its CA, authenticated with this
+/// computer's device certificate, which Server Link keeps up to date. Chat
+/// and the local speech format both pass through, because the server runs
+/// the same inference service.
+fn server_target(provider: &Value, path: &str) -> Result<Target, String> {
+    if provider.get("enabled") != Some(&json!(true)) {
+        return Err("server provider is disabled".into());
+    }
+    if path == "/v1/responses" {
+        return Err("provider endpoint unsupported".into());
+    }
+    let url = parse_url(provider["base_url"].as_str().unwrap_or_default())?;
+    if url.scheme != "https" || url.host.is_empty() {
+        return Err("server providers require HTTPS".into());
+    }
+    let (ca, identity) = server_files(provider)?;
+    Ok(Target::Remote {
+        port: url.port.unwrap_or(443),
+        path: format!(
+            "{}{}",
+            url.path.trim_end_matches('/'),
+            path.strip_prefix("/v1").unwrap_or(path)
+        ),
+        host: url.host,
+        tls: true,
+        headers: Vec::new(),
+        device: Some((ca, identity)),
+    })
+}
+
+fn server_files(provider: &Value) -> Result<(String, String), String> {
+    let file = |key: &str| {
+        provider[key]
+            .as_str()
+            .filter(|p| p.starts_with('/'))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("server provider {key} required"))
+    };
+    Ok((file("ca_file")?, file("identity_file")?))
+}
+
+/// TLS to a paired server: only its CA is trusted, and the device
+/// certificate is presented. Read on each connection, so a renewed
+/// certificate is used without a restart.
+pub(crate) fn server_tls(
+    ca_file: &str,
+    identity_file: &str,
+) -> Result<Arc<tokio_rustls::rustls::ClientConfig>, Failure> {
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let ca = std::fs::read(ca_file).map_err(|_| Failure::Unavailable)?;
+    let identity = std::fs::read(identity_file).map_err(|_| Failure::Unavailable)?;
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&ca) {
+        roots
+            .add(cert.map_err(|_| Failure::Unavailable)?)
+            .map_err(|_| Failure::Unavailable)?;
+    }
+    let chain = CertificateDer::pem_slice_iter(&identity)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Failure::Unavailable)?;
+    let key = PrivateKeyDer::from_pem_slice(&identity).map_err(|_| Failure::Unavailable)?;
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Failure::Unavailable)?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(|_| Failure::Unavailable)?;
+    Ok(Arc::new(config))
+}
+
+/// Reads the provider configuration. Without a file, only this computer's own
+/// AI is configured, so a paired server can be offered before AI is set up here.
+#[must_use]
+pub fn read_config(path: &Path) -> Option<Value> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+            Some(json!({"default_provider": "local", "providers": {"local": {
+                "kind": "local",
+                "socket": runtime.join("enzimos-inference/service.sock"),
+            }}}))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Adds the providers paired servers registered, one file each in `dir`.
+/// Only `enzimos-server` providers named `server-…` are taken, so a request
+/// reaches a server only when someone picked it. A name already configured is
+/// never replaced, and files another user could change are ignored.
+#[allow(unsafe_code, reason = "Linux syscall ABI (getuid).")]
+pub fn add_server_providers(config: &mut Value, dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    for file in files {
+        let Ok(meta) = std::fs::symlink_metadata(&file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            eprintln!(
+                "enzimos-ai-gateway: ignoring {}: not a private file",
+                file.display()
+            );
+            continue;
+        }
+        let Ok(Ok(added)) = std::fs::read(&file).map(|raw| serde_json::from_slice::<Value>(&raw))
+        else {
+            continue;
+        };
+        let Some(providers) = added["providers"].as_object() else {
+            continue;
+        };
+        for (name, provider) in providers {
+            if provider["kind"] != "enzimos-server"
+                || !name.starts_with("server-")
+                || config["providers"].get(name).is_some()
+            {
+                continue;
+            }
+            if config["providers"].is_null() {
+                config["providers"] = json!({});
+            }
+            config["providers"][name] = provider.clone();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -490,8 +646,10 @@ impl Gateway {
                 return Err("registered provider selection required".into());
             }
             // Credential and enabled checks are deferred so a broken cloud key cannot block local startup.
+            // A paired server that is gone stays the choice, so requests fail
+            // instead of going to a provider nobody picked.
             let name = value["default_provider"].as_str().unwrap_or_default();
-            if validator_config["providers"].get(name).is_none() {
+            if validator_config["providers"].get(name).is_none() && !name.starts_with("server-") {
                 return Err("unknown provider".into());
             }
             Ok(value)
@@ -622,7 +780,7 @@ impl Gateway {
                         let local = p["kind"] == "local";
                         // Use the same implicit chat capability as the request router.
                         let capabilities = p.get("capabilities").cloned().unwrap_or_else(|| {
-                            if p["kind"] == "openai-compatible" {json!(["chat"])} else {json!([])}
+                            if p["kind"] == "openai-compatible" || p["kind"] == "enzimos-server" {json!(["chat"])} else {json!([])}
                         });
                         let mut row = json!({"id": id, "name": provider_name(id, p), "kind": p["kind"], "enabled": p.get("enabled").cloned().unwrap_or(json!(local)), "capabilities": capabilities});
                         if let Ok(Some(directory)) = keys::directory(&config)
@@ -760,7 +918,7 @@ impl Gateway {
             .unwrap_or_else(|| "local".into());
         let provider = config["providers"]
             .get(&name)
-            .ok_or_else(|| Failure::Bad("unknown provider".into()))?;
+            .ok_or_else(|| Failure::Bad(unknown_provider(Some(&name))))?;
         let read = |(status, body): (u16, Vec<u8>)| {
             if status != 200 {
                 return Err(Failure::Unavailable);
@@ -816,6 +974,21 @@ impl Gateway {
                 }
                 Ok(list)
             }
+            "enzimos-server" => {
+                if provider.get("enabled") != Some(&json!(true)) {
+                    return Err(Failure::Bad("server provider is disabled".into()));
+                }
+                let (ca, identity) = server_files(provider).map_err(Failure::Bad)?;
+                let endpoint =
+                    upstream::Endpoint::parse(provider["base_url"].as_str().unwrap_or_default())
+                        .map_err(Failure::Bad)?
+                        .with_device(ca, identity);
+                read(
+                    endpoint
+                        .fetch(&endpoint.request("GET", "/models", &[], None))
+                        .await?,
+                )
+            }
             _ => Err(Failure::Bad("unsupported provider adapter".into())),
         }
     }
@@ -850,15 +1023,20 @@ impl Gateway {
                 tls,
                 path,
                 headers,
+                device,
             } => {
                 let tcp = step(15, TcpStream::connect((host.as_str(), *port))).await?;
                 let stream: Box<dyn Stream> = if *tls {
                     let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
                         .map_err(|_| Failure::Unavailable)?;
+                    let config = match device {
+                        Some((ca, identity)) => server_tls(ca, identity)?,
+                        None => tls_config()?,
+                    };
                     Box::new(
                         step(
                             15,
-                            tokio_rustls::TlsConnector::from(tls_config()?).connect(name, tcp),
+                            tokio_rustls::TlsConnector::from(config).connect(name, tcp),
                         )
                         .await?,
                     )
