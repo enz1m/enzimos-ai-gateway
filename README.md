@@ -7,6 +7,11 @@ Separate per-user service for explicitly selecting a local inference socket or a
 OpenAI-compatible HTTPS endpoint. It does not load weights, detect hardware or
 choose llama.cpp flags. It manages provider credentials and account sign-in.
 
+<p align="center">
+  <a href="docs/screenshots/settings.webp"><img src="docs/screenshots/settings.webp" width="800" alt="The AI page in Settings with chat, writing, dictation, translation and photos all handled on this computer"></a>
+  <br><sub>Choosing where each AI task runs, in Settings</sub>
+</p>
+
 Implemented: local chat/PCM-speech routing, explicitly enabled remote chat and
 Responses protocol routes, streaming relay, private Unix IPC, credential-file
 permission checks, output/connection bounds, disconnect cancellation. No implicit
