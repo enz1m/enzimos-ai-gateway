@@ -8,7 +8,7 @@ OpenAI-compatible HTTPS endpoint. It does not load weights, detect hardware or
 choose llama.cpp flags. It manages provider credentials and account sign-in.
 
 <p align="center">
-  <a href="docs/screenshots/settings.webp"><img src="docs/screenshots/settings.webp" width="800" alt="The AI page in Settings with chat, writing, dictation, translation and photos all handled on this computer"></a>
+  <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" width="800" alt="The AI page in Settings with chat, writing, dictation, translation and photos all handled on this computer"></a>
   <br><sub>Choosing where each AI task runs, in Settings</sub>
 </p>
 
