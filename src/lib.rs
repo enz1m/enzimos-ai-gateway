@@ -606,7 +606,6 @@ async fn client_gone(reader: &mut tokio::net::unix::OwnedReadHalf) {
     }
     let fd = reader.as_ref().as_raw_fd();
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let mut poll = libc::pollfd {
             fd,
             events: 0,
@@ -617,7 +616,25 @@ async fn client_gone(reader: &mut tokio::net::unix::OwnedReadHalf) {
         {
             return;
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Connects to the local service, waiting for it while it starts or restarts.
+/// Nothing has been sent yet, so trying again cannot run a request twice.
+async fn connect_local(socket: &str) -> Result<UnixStream, Failure> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    step(5, async {
+        loop {
+            match UnixStream::connect(socket).await {
+                Err(error) if matches!(error.kind(), ConnectionRefused | NotFound) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
 }
 
 /// Bound one network step; a dead route must not hold a job slot for the
@@ -1010,7 +1027,7 @@ impl Gateway {
                     .await;
             }
             Target::Local { socket, path } => {
-                let stream = step(15, UnixStream::connect(socket)).await?;
+                let stream = connect_local(socket).await?;
                 (
                     Box::new(stream),
                     http::post(path, "localhost", &[], body),

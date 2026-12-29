@@ -930,6 +930,41 @@ async fn fake_local(path: PathBuf) -> Arc<Mutex<Vec<String>>> {
     seen
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_starting_local_service_gets_waiting_requests_once() {
+    let dir = private_dir();
+    let local = dir.path().join("local.sock");
+    let socket = start(
+        config(local.to_str().unwrap(), "https://x.example/v1"),
+        dir.path(),
+        false,
+    )
+    .await;
+    let raw = |text: &str| {
+        post(
+            "/v1/chat/completions",
+            &json!({"messages": [{"role": "user", "content": text}]}),
+        )
+    };
+    let mut cancelled = UnixStream::connect(&socket).await.unwrap();
+    cancelled
+        .write_all(raw("cancelled").as_bytes())
+        .await
+        .unwrap();
+    let waiting = tokio::spawn({
+        let (socket, raw) = (socket.clone(), raw("waiting"));
+        async move { request(&socket, raw).await }
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    drop(cancelled);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let seen = fake_local(local).await;
+    assert!(waiting.await.unwrap().starts_with("HTTP/1.1 200"));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() == 1 && seen[0].contains("waiting"), "{seen:?}");
+}
+
 /// A server that answers only devices of its own authority: it records each
 /// request and streams a reply.
 async fn fake_server(
