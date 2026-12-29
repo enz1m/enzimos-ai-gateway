@@ -800,7 +800,7 @@ impl Gateway {
         }
         let limit = match path {
             "/v1/preferences" => 4096,
-            "/v1/models/warmup" => 8192,
+            "/v1/models/warmup" => 32 * 1024,
             "/v1/credentials" => 20480,
             _ => 3 * 1024 * 1024,
         };
