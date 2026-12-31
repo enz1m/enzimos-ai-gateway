@@ -441,8 +441,13 @@ pub(crate) fn server_tls(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| Failure::Unavailable)?;
     let key = PrivateKeyDer::from_pem_slice(&identity).map_err(|_| Failure::Unavailable)?;
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+    // enzimOS Server uses the first group it gets a key share for, so the
+    // post-quantum one leads. Other servers ask for it when they prefer it.
+    let mut provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .sort_by_key(|group| group.name() != tokio_rustls::rustls::NamedGroup::X25519MLKEM768);
+    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|_| Failure::Unavailable)?
         .with_root_certificates(roots)
@@ -577,7 +582,7 @@ fn tls_config() -> Result<Arc<tokio_rustls::rustls::ClientConfig>, Failure> {
                 eprintln!("enzimos-ai-gateway: no system TLS root certificates; remote providers unavailable");
                 return None;
             }
-            let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+            let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
             let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .ok()?

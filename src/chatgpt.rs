@@ -53,9 +53,9 @@ fn now() -> u64 {
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut buffer = [0; N];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut buffer)
         .map_err(|_| "no system randomness".to_owned())?;
     Ok(buffer)
@@ -160,9 +160,9 @@ impl Keys {
             self.fetched = Some((provider.issuer.clone(), Instant::now(), set));
         }
         let (n, e) = self.key(kid).ok_or(REFUSED)?;
-        ring::signature::RsaPublicKeyComponents { n: &n, e: &e }
+        aws_lc_rs::signature::RsaPublicKeyComponents { n: &n, e: &e }
             .verify(
-                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
                 signed.as_bytes(),
                 &signature,
             )
@@ -336,7 +336,7 @@ impl Accounts {
             let redirect = format!("http://127.0.0.1:{port}{CALLBACK}");
             let verifier = base64url(&random_bytes::<32>()?);
             let challenge = base64url(
-                ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref(),
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes()).as_ref(),
             );
             let state = base64url(&random_bytes::<16>()?);
             let nonce = base64url(&random_bytes::<16>()?);
@@ -1013,7 +1013,7 @@ impl Translator {
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::{Keys, Provider};
-    use ring::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
+    use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
     use serde_json::{Value, json};
 
     pub(crate) fn base64url(data: &[u8]) -> String {
@@ -1033,8 +1033,8 @@ pub(crate) mod tests_support {
             part(&json!({"alg": "RS256", "kid": kid})),
             part(claims)
         );
-        let mut signature = vec![0; key.public().modulus_len()];
-        let random = ring::rand::SystemRandom::new();
+        let mut signature = vec![0; key.public_modulus_len()];
+        let random = aws_lc_rs::rand::SystemRandom::new();
         key.sign(
             &RSA_PKCS1_SHA256,
             &random,
@@ -1047,9 +1047,11 @@ pub(crate) mod tests_support {
 
     /// The key set that publishes the fixture key as `kid`.
     pub(crate) fn jwks(kid: &str) -> Value {
-        let public = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(fixture_key().public_key());
+        let key = fixture_key();
+        let public = key.public_key();
         json!({"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
-            "n": base64url(&public.n), "e": base64url(&public.e)}]})
+            "n": base64url(public.modulus().big_endian_without_leading_zero()),
+            "e": base64url(public.exponent().big_endian_without_leading_zero())}]})
     }
 
     pub(crate) struct Verifier(Provider, Keys);

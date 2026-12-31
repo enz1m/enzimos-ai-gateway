@@ -550,7 +550,8 @@ async fn chatgpt_sign_in_relay_refresh_and_sign_out() {
         .clone();
     let form = upstream::query(&exchange);
     let challenge = base64url(
-        ring::digest::digest(&ring::digest::SHA256, form["code_verifier"].as_bytes()).as_ref(),
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, form["code_verifier"].as_bytes())
+            .as_ref(),
     );
     assert_eq!(
         (form["client_id"].as_str(), form["code"].as_str(), challenge),
@@ -972,7 +973,7 @@ async fn fake_server(
 ) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_slice(fixture.device_ca.as_bytes()).unwrap())
@@ -1026,7 +1027,7 @@ fn private_file(path: &Path, contents: &str) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn paired_server_uses_the_device_certificate_and_never_falls_back() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = private_dir();
     let local = dir.path().join("local.sock");
     let local_seen = fake_local(local.clone()).await;
