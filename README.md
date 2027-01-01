@@ -152,6 +152,10 @@ Tests use private sockets, temporary credentials and loopback provider fixtures.
 They do not discover real credentials, contact paid providers or start host services.
 `deploy/` supplies an opt-in user unit; building does not enable it.
 
+## Community
+
+Questions, ideas or something to show? Join the [enzimOS forum](https://forum.enzim.dev).
+
 ## License
 
 MIT; see [LICENSE](LICENSE).
